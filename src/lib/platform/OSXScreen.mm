@@ -331,7 +331,7 @@ OSXScreen::getClipboard(ClipboardID id, IClipboard* dst) const
 bool
 OSXScreen::getClipboardSnapshot(ClipboardID id, std::shared_ptr<const String>* data, UInt32* sequence) const
 {
-	return m_clipboardSharingEnabled && id < kClipboardEnd && m_clipboardWorker && m_clipboardWorker->snapshot(data, sequence);
+	return m_clipboardSharingEnabled && id == kClipboardClipboard && m_clipboardWorker && m_clipboardWorker->snapshot(data, sequence);
 }
 
 void
@@ -345,10 +345,60 @@ OSXScreen::getShape(SInt32& x, SInt32& y, SInt32& w, SInt32& h) const
 	h = m_h;
 }
 
+bool
+OSXScreen::getVisibleAreaAt(SInt32 x, SInt32 y, SInt32& ox, SInt32& oy,
+                            SInt32& width, SInt32& height) const
+{
+	std::lock_guard<std::mutex> lock(m_shapeMutex);
+	if (m_displayConfiguring) return false;
+	for (const auto& area : m_visibleAreas) {
+		if (CGRectContainsPoint(area, CGPointMake(x, y))) {
+			ox = area.origin.x;
+			oy = area.origin.y;
+			width = area.size.width;
+			height = area.size.height;
+			return true;
+		}
+	}
+	return false;
+}
+
+bool
+OSXScreen::adjustPointToVisibleAreaNearAnchor(SInt32 anchorX, SInt32 anchorY,
+                                             SInt32& x, SInt32& y)
+{
+	std::lock_guard<std::mutex> lock(m_shapeMutex);
+	if (m_displayConfiguring || m_visibleAreas.empty()) return false;
+	// Unequal or offset monitors leave holes inside the desktop union. If
+	// the exit monitor was unplugged, use the closest surviving output.
+	double bestDistance = std::numeric_limits<double>::infinity();
+	const CGRect* best = nullptr;
+	for (const auto& area : m_visibleAreas) {
+		const double dx = std::clamp<double>(anchorX, CGRectGetMinX(area),
+			CGRectGetMaxX(area) - 1) - anchorX;
+		const double dy = std::clamp<double>(anchorY, CGRectGetMinY(area),
+			CGRectGetMaxY(area) - 1) - anchorY;
+		const double distance = dx * dx + dy * dy;
+		if (distance < bestDistance) {
+			best = &area;
+			bestDistance = distance;
+			if (distance == 0) break;
+		}
+	}
+	if (!best) return false;
+	x = std::clamp<SInt32>(x, CGRectGetMinX(*best), CGRectGetMaxX(*best) - 1);
+	y = std::clamp<SInt32>(y, CGRectGetMinY(*best), CGRectGetMaxY(*best) - 1);
+	return true;
+}
+
 void
 OSXScreen::getCursorPos(SInt32& x, SInt32& y) const
 {
 	CGEventRef event = CGEventCreate(NULL);
+	if (!event) {
+		getCursorCenter(x, y);
+		return;
+	}
 	CGPoint mouse = CGEventGetLocation(event);
 	x                = mouse.x;
 	y                = mouse.y;
@@ -462,8 +512,21 @@ OSXScreen::compensatePointerMotion(CGEventRef event, CGEventTimestamp ticks, dou
 	}
 	bool changed = false;
 	CGPoint imposed = CGPointZero;
-	while (!m_pointerPositionChanges.empty() && m_pointerPositionChanges.front().ticks <= ticks) {
+	while (!m_pointerPositionChanges.empty()) {
 		const auto& change = m_pointerPositionChanges.front();
+		if (change.ticks > ticks) {
+			// A coalesced HID packet can be timestamped before leave(), yet
+			// include the subsequent move to the parking point. Only reconcile
+			// the first warp, when the event actually landed on that exact
+			// point and its vector is closer to the imposed move than zero.
+			// Keep all residual movement, including an immediate real return.
+			if (changed || !change.entryPark || !m_pointerDetached || m_isOnScreen.load() ||
+				!m_lastNativePointerValid || m_pointerPositionChanges.size() != 1 ||
+				!CGPointEqualToPoint(CGEventGetLocation(event), m_parkPoint)) break;
+			const double rx = dx - std::trunc(change.value.x);
+			const double ry = dy - std::trunc(change.value.y);
+			if (rx * rx + ry * ry >= dx * dx + dy * dy) break;
+		}
 		if (change.absolute) {
 			// Direct CG posting already applied its absolute position before
 			// the tap sees it. Reconcile that anchor separately; do not invent
@@ -1030,8 +1093,6 @@ OSXScreen::hideCursor()
 	// appears to fix "mouse randomly not hiding" bug
 	if (!m_isPrimary) CGAssociateMouseAndMouseCursorPosition(true);
 
-	logCursorVisibility();
-
 	m_cursorHidden = true;
 }
 
@@ -1061,7 +1122,7 @@ OSXScreen::enable()
 	// Poll only memory on the input thread. Native polling and all conversion
 	// run on the worker; this also drains completions without a cross-thread
 	// callback retaining the screen or its event queue during teardown.
-	// The worker throttles unchanged native polling to the original 1 second.
+	// The worker returns to 1 Hz after brief bursts following local actions.
 	m_clipboardTimer = m_events->newTimer(0.1, NULL);
 	m_events->adoptHandler(Event::kTimer, m_clipboardTimer,
 							new TMethodEventJob<OSXScreen>(this,
@@ -1340,6 +1401,7 @@ OSXScreen::tryEnterAt(SInt32 x, SInt32 y)
 	}
 	// One owner operation: no remote callback may park between this warp
 	// and the local transition. Keep no-position recovery in tryEnter().
+	adjustPointToVisibleAreaNearAnchor(x, y, x, y);
 	if (warpPointer(CGPointMake(x, y)) != kCGErrorSuccess) {
 		showCursor();
 		m_isOnScreen = !m_pointerDetached;
@@ -1371,10 +1433,13 @@ OSXScreen::leave()
 		// queued across the ownership change, which would otherwise lose the
 		// warp-bearing event and apply its compensation to a later real delta.
 		setInputCapture(true);
+		const bool noPriorWarp = m_pointerPositionChanges.empty();
 		if (warpPointer(m_parkPoint) != kCGErrorSuccess) {
 			setInputCapture(false);
 			return false;
 		}
+		if (noPriorWarp && m_pointerPositionChanges.size() == 1)
+			m_pointerPositionChanges.front().entryPark = true;
 
 		// A warp alone doesn't send a hover event. Give the Dock a leave
 		// before hiding, below our HID tap so this is never client motion.
@@ -1432,6 +1497,7 @@ OSXScreen::leave()
 	if (m_isPrimary) avoidHesitatingCursor();
 
 	// now off screen
+	m_clipboardActivity = true;
 	m_isOnScreen = false;
 
 	return true;
@@ -1440,7 +1506,9 @@ OSXScreen::leave()
 bool
 OSXScreen::setClipboard(ClipboardID id, const IClipboard* src)
 {
-	if (src == nullptr) return true;
+	// macOS has no independent X11 PRIMARY selection. Highlighting text
+	// on Linux must not overwrite Cmd+C or cancel a pending real copy.
+	if (id == kClipboardSelection || src == nullptr) return true;
 	return setClipboardSnapshot(id, std::make_shared<const String>(IClipboard::marshall(src)), 0);
 }
 
@@ -1454,6 +1522,7 @@ bool
 OSXScreen::setClipboardSnapshot(ClipboardID id, const std::shared_ptr<const String>& data,
                                 std::uint64_t publicationId)
 {
+	if (id == kClipboardSelection) return false;
 	return m_clipboardSharingEnabled && m_clipboardWorker && m_clipboardWorker->publish(id, data, publicationId);
 }
 
@@ -1463,14 +1532,12 @@ OSXScreen::checkClipboards()
 	if (!m_clipboardSharingEnabled || !m_clipboardWorker) return;
 	UInt32 sequence;
 	if (m_clipboardWorker->takeReady(&sequence)) {
-		for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-			for (auto type : {m_events->forClipboard().clipboardGrabbed(), m_events->forClipboard().clipboardChanged()}) {
-				auto* info = static_cast<ClipboardInfo*>(malloc(sizeof(ClipboardInfo)));
-				if (!info) continue;
-				info->m_id = id;
-				info->m_sequenceNumber = sequence;
-				sendEvent(type, info);
-			}
+		for (auto type : {m_events->forClipboard().clipboardGrabbed(), m_events->forClipboard().clipboardChanged()}) {
+			auto* info = static_cast<ClipboardInfo*>(malloc(sizeof(ClipboardInfo)));
+			if (!info) continue;
+			info->m_id = kClipboardClipboard;
+			info->m_sequenceNumber = sequence;
+			sendEvent(type, info);
 		}
 	}
 	for (const auto& result : m_clipboardWorker->takePublications()) {
@@ -1479,7 +1546,8 @@ OSXScreen::checkClipboards()
 		*info = result;
 		sendEvent(m_events->forClipboard().clipboardPublished(), info);
 	}
-	m_clipboardWorker->poll(m_sequenceNumber);
+	m_clipboardWorker->poll(m_sequenceNumber, m_clipboardActivity.exchange(false),
+		!m_clipboardFollowFocus || m_isOnScreen.load());
 }
 
 void
@@ -1514,13 +1582,17 @@ void
 OSXScreen::resetOptions()
 {
 	m_clipboardSharingEnabled = true;
+	m_clipboardFollowFocus = false;
 }
 
 void
 OSXScreen::setOptions(const OptionsList& options)
 {
     for (size_t i = 0; i + 1 < options.size(); i += 2) {
-        if (options[i] == kOptionClipboardSharing) {
+        if (options[i] == kOptionClipboardFollowFocus) {
+            m_clipboardFollowFocus = options[i + 1] != 0;
+        }
+        else if (options[i] == kOptionClipboardSharing) {
             m_clipboardSharingEnabled = options[i + 1] != 0;
             if (!m_clipboardSharingEnabled && m_clipboardWorker) m_clipboardWorker->cancel();
         }
@@ -1531,6 +1603,11 @@ void
 OSXScreen::setSequenceNumber(UInt32 seqNum)
 {
 	m_sequenceNumber = seqNum;
+	// Called by both roles just before entering. Enqueue the baseline before
+	// the new owner can paste or receive the previous device's clipboard.
+	if (m_clipboardFollowFocus && m_clipboardSharingEnabled && m_clipboardWorker) {
+		m_clipboardWorker->poll(seqNum, true, true);
+	}
 }
 
 bool
@@ -2318,6 +2395,7 @@ OSXScreen::updateScreenShape()
 	CGDirectDisplayID displays[maxDisplays];
 	CGDisplayCount count = 0;
 	CGRect total = CGRectNull, mainBounds = CGRectNull;
+	std::vector<CGRect> areas;
 	auto valid = [](CGRect r) {
 		// Match Server.cpp's minimum usable screen dimension: smaller transient
 		// shapes cannot accept crossing and must not stop the recovery timer.
@@ -2342,6 +2420,7 @@ OSXScreen::updateScreenShape()
 		for (CGDisplayCount i = 0; i < count; ++i) {
 			const CGRect rect = CGDisplayBounds(displays[i]);
 			if (!valid(rect)) { available = false; break; }
+			areas.push_back(rect);
 			total = CGRectUnion(total, rect);
 			if (displays[i] == main) mainBounds = rect;
 		}
@@ -2357,7 +2436,14 @@ OSXScreen::updateScreenShape()
 			cx = mainBounds.origin.x + mainBounds.size.width / 2;
 			cy = mainBounds.origin.y + mainBounds.size.height / 2;
 		}
-		changed = m_shapeNeedsNotify || x != m_x || y != m_y || w != m_w || h != m_h || cx != m_xCenter || cy != m_yCenter;
+		else {
+			areas.clear();
+		}
+		changed = m_shapeNeedsNotify || x != m_x || y != m_y || w != m_w || h != m_h ||
+			cx != m_xCenter || cy != m_yCenter || areas.size() != m_visibleAreas.size() ||
+			!std::equal(areas.begin(), areas.end(), m_visibleAreas.begin(),
+				[](CGRect a, CGRect b) { return CGRectEqualToRect(a, b); });
+		m_visibleAreas = std::move(areas);
 		m_shapeNeedsNotify = false;
 		m_x = x; m_y = y; m_w = w; m_h = h; m_xCenter = cx; m_yCenter = cy;
 	}
@@ -2803,6 +2889,7 @@ OSXScreen::handleCGInputEvent(CGEventTapProxy proxy,
 		case kCGEventOtherMouseUp: {
 			const auto macButton = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber) + 1;
 			if (local) {
+				screen->m_clipboardActivity = true;
 				auto held = screen->m_handoffButtonGenerations.find(screen->mapMacButtonToBarrier(macButton));
 				if (held != screen->m_handoffButtonGenerations.end()) {
 					screen->m_handoffButtonGenerations.erase(held);
@@ -2865,6 +2952,11 @@ OSXScreen::handleCGInputEvent(CGEventTapProxy proxy,
 		case kCGEventKeyDown:
 		case kCGEventKeyUp:
 		case kCGEventFlagsChanged: {
+			// A single activity bit, never a key value or a pasteboard read on
+			// the input thread. Includes keyboard shortcuts on non-US layouts.
+			if (local && type == kCGEventKeyDown &&
+				(CGEventGetFlags(event) & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl)))
+				screen->m_clipboardActivity = true;
 			const auto code = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
 			bool released = type == kCGEventKeyUp;
 			if (type == kCGEventFlagsChanged) {
@@ -3082,7 +3174,7 @@ logCursorVisibility()
 {
 	// CGCursorIsVisible is probably deprecated because its unreliable.
 	if (!CGCursorIsVisible()) {
-		LOG((CLOG_WARN "cursor may not be visible"));
+		LOG((CLOG_DEBUG "cursor visibility has not yet updated after show"));
 	}
 }
 

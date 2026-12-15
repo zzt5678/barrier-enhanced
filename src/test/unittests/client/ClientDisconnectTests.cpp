@@ -1156,6 +1156,78 @@ TEST(ClientDisconnectTests, pendingImmutableSnapshotReapsByPointerIdentity)
     EXPECT_EQ(expected.get(), proxy->lastClipboardData.get());
 }
 
+TEST(ClientDisconnectTests, incomingClipboardReapsOnlySuccessfulMatchingSend)
+{
+    NiceMock<MockEventQueue> events;
+    ClientEvents clientEvents;
+    IScreenEvents screenEvents;
+    FileEvents fileEvents;
+    IStreamEvents streamEvents;
+    ClipboardEvents clipboardEvents;
+    IDataSocketEvents dataSocketEvents;
+    ISocketEvents socketEvents;
+    setConnectedClientEventDefaults(events, clientEvents, screenEvents, fileEvents,
+                                    streamEvents, clipboardEvents, dataSocketEvents,
+                                    socketEvents);
+
+    EnterPlatformScreen* platform = new EnterPlatformScreen();
+    platform->clipboardAvailable = true;
+    barrier::Screen screen(platform, &events);
+    ClientArgs args;
+    Client client(&events, "client", NetworkAddress(), new DummySocketFactory(),
+                  &screen, args);
+
+    UInt32 streamDeletedCount = 0;
+    CountingStream* stream = new CountingStream(&streamDeletedCount);
+    PendingClipboardServerProxy* proxy =
+        new PendingClipboardServerProxy(&client, stream, &events);
+    client.testSetStreamOnly(stream);
+    client.testSetServerProxy(proxy);
+
+    client.testHandleClipboardGrabbed(kClipboardClipboard);
+
+    Clipboard remoteClipboard;
+    ASSERT_TRUE(remoteClipboard.open(0));
+    remoteClipboard.empty();
+    remoteClipboard.add(IClipboard::kText, "remote clipboard");
+    remoteClipboard.close();
+
+    const auto remote = std::make_shared<const String>(remoteClipboard.marshall());
+    client.testSendClipboard(kClipboardClipboard);
+    ASSERT_TRUE(client.testClipboardSendPending(kClipboardClipboard));
+    EXPECT_FALSE(client.setClipboardData(kClipboardClipboard,remote));
+    EXPECT_EQ(0u, platform->setClipboardSnapshotCount);
+    proxy->reapReady = true;
+    proxy->reapSucceeded = false;
+    EXPECT_FALSE(client.setClipboardData(kClipboardClipboard,remote));
+    EXPECT_EQ(0u, platform->setClipboardSnapshotCount);
+    EXPECT_TRUE(client.testOwnClipboard(kClipboardClipboard));
+    EXPECT_FALSE(client.testClipboardSent(kClipboardClipboard));
+    client.testSendClipboard(kClipboardClipboard);
+    ASSERT_TRUE(client.testClipboardSendPending(kClipboardClipboard));
+    proxy->reapSucceeded = true;
+    EXPECT_TRUE(client.setClipboardData(kClipboardClipboard,remote));
+    EXPECT_FALSE(client.testOwnClipboard(kClipboardClipboard));
+    EXPECT_EQ(1u, platform->setClipboardSnapshotCount);
+    EXPECT_EQ(remote.get(), platform->lastSetClipboardSnapshot.get());
+    client.testHandleClipboardGrabbed(kClipboardClipboard);
+    client.testSendClipboard(kClipboardClipboard);
+    ASSERT_TRUE(client.testClipboardSendPending(kClipboardClipboard));
+    client.testHandleClipboardGrabbed(kClipboardClipboard);
+    EXPECT_FALSE(client.setClipboardData(kClipboardClipboard,remote));
+    EXPECT_EQ(1u, platform->setClipboardSnapshotCount);
+    EXPECT_EQ(remote.get(), platform->lastSetClipboardSnapshot.get());
+    // Turning sharing off invalidates this ownership. On re-enable a
+    // pre-pause local copy must neither be sent nor block the next arrival.
+    ASSERT_TRUE(client.testOwnClipboard(kClipboardClipboard));
+    client.setOptions({kOptionClipboardSharing, 0});
+    EXPECT_FALSE(client.testOwnClipboard(kClipboardClipboard));
+    EXPECT_FALSE(client.testClipboardRetryPending(kClipboardClipboard));
+    client.setOptions({kOptionClipboardFollowFocus, 1, kOptionClipboardSharing, 1});
+    EXPECT_TRUE(client.setClipboardData(kClipboardClipboard, remote));
+    EXPECT_EQ(2u, platform->setClipboardSnapshotCount);
+}
+
 TEST(ClientDisconnectTests, remoteClipboardDoesNotOverwriteUnsentLocalClipboard)
 {
     NiceMock<MockEventQueue> events;

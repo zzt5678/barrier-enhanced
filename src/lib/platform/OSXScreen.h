@@ -73,6 +73,10 @@ public:
     virtual void        getShape(SInt32& x, SInt32& y,
                             SInt32& width, SInt32& height) const override;
     virtual void        getCursorPos(SInt32& x, SInt32& y) const override;
+    bool                getVisibleAreaAt(SInt32, SInt32, SInt32&, SInt32&,
+                            SInt32&, SInt32&) const override;
+    bool                adjustPointToVisibleAreaNearAnchor(
+                            SInt32, SInt32, SInt32&, SInt32&) override;
 
     // IPrimaryScreen overrides
     virtual void        reconfigure(UInt32 activeSides) override;
@@ -307,6 +311,7 @@ private:
 
     // screen shape stuff
     mutable std::mutex    m_shapeMutex;
+    std::vector<CGRect>   m_visibleAreas;
     SInt32                m_x = 0, m_y = 0;
     SInt32                m_w = 0, m_h = 0;
     SInt32                m_xCenter = 0, m_yCenter = 0;
@@ -340,6 +345,7 @@ private:
         CGEventTimestamp ticks;
         CGPoint value;
         bool absolute; // direct-CG anchor, otherwise an actual warp offset
+        bool entryPark = false;
     };
     std::deque<PointerPositionChange> m_pointerPositionChanges;
     CGPoint             m_lastNativePointer = CGPointZero;
@@ -368,6 +374,8 @@ private:
     // clipboards
     std::unique_ptr<OSXClipboardWorker> m_clipboardWorker;
     std::atomic<bool> m_clipboardSharingEnabled{true};
+    bool m_clipboardFollowFocus = false;
+    std::atomic<bool> m_clipboardActivity{false};
     UInt32                m_sequenceNumber;
 
     // screen saver stuff

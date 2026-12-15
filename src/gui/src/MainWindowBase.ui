@@ -408,7 +408,7 @@
        <item>
         <widget class="QCheckBox" name="m_pCheckBoxEnableDragDrop">
          <property name="text">
-          <string>Enable file, folder, and image drag and drop</string>
+          <string>Drag and drop files, folders and images</string>
          </property>
         </widget>
        </item>

@@ -11,6 +11,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QImageReader>
+#include <QScopedValueRollback>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -19,6 +21,7 @@
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
+#include <QTextBoundaryFinder>
 #include <QTimer>
 #include <QUrl>
 #include <QUuid>
@@ -63,20 +66,19 @@ protected:
     }
 };
 
-QString normalizePathLikeText(const QString& text)
+// The digest covers the full representation. Never retain a text prefix as a key.
+QString signatureFor(const QByteArray& data)
 {
-    QString normalized = text.trimmed();
-    if (normalized.startsWith('"') && normalized.endsWith('"') && normalized.size() > 1) {
-        normalized = normalized.mid(1, normalized.size() - 2);
-    }
-    return normalized;
+    return QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
 }
 
-QString joinPathsSignature(const QStringList& paths)
+bool openPrivatePayload(QSaveFile& file)
 {
-    QStringList normalized = paths;
-    normalized.sort();
-    return normalized.join(QStringLiteral("||"));
+    if (!file.open(QIODevice::WriteOnly)) return false;
+#ifndef Q_OS_WIN
+    if (!file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)) return false;
+#endif
+    return true;
 }
 
 QString fallbackInboxDir(const QString& storageRoot)
@@ -107,7 +109,7 @@ bool writeImageFile(const QString& filePath, const QImage& image)
 {
     QDir().mkpath(QFileInfo(filePath).absolutePath());
     QSaveFile file(filePath);
-    return file.open(QIODevice::WriteOnly) && image.save(&file, "PNG") && file.commit();
+    return openPrivatePayload(file) && image.save(&file, "PNG") && file.commit();
 }
 
 void assertWorkflowThread(const QObject* object)
@@ -150,6 +152,15 @@ WorkflowStore::WorkflowStore(AppConfig& appConfig, QObject* parent) :
     auto* timer = new QTimer(this);
     timer->setInterval(5000);
     connect(timer, &QTimer::timeout, this, &WorkflowStore::evaluateRuntimeMode);
+    connect(&appConfig, &AppConfig::workflowEnabledChanged, this, [this](bool enabled) {
+        if (!enabled) {
+            ++m_clipboardRevision;
+            m_pendingClipboardImage.reset();
+            if (m_imageWorker && !m_activeImageIsScreenshot) m_imageWorker->requestInterruption();
+            m_lastSignature.clear();
+        }
+        emit historyEnabledChanged(enabled);
+    });
     timer->start();
 }
 
@@ -203,6 +214,74 @@ void WorkflowStore::setInteractiveSessionOpen(bool open)
 QString WorkflowStore::runtimeModeText() const
 {
     return workflowRuntimeModeText(m_runtimeMode);
+}
+
+bool WorkflowStore::historyEnabled() const
+{
+    return m_appConfig->getWorkflowEnabled();
+}
+
+void WorkflowStore::setHistoryEnabled(bool enabled)
+{
+    m_appConfig->setWorkflowEnabled(enabled);
+    m_appConfig->saveSettings();
+}
+
+bool WorkflowStore::copyToClipboard(const QString& contextId, QString* error)
+{
+    assertWorkflowThread(this);
+    auto fail = [error](const QString& message) {
+        if (error) *error = message;
+        return false;
+    };
+    const auto* item = contextById(contextId);
+    if (!m_clipboard || !item || !item->payloadAvailable)
+        return fail(tr("This item is no longer available."));
+    const auto bytes = fetchContextPayload(contextId);
+    if (bytes.isEmpty()) return fail(tr("This item is no longer available."));
+
+    // Build the complete replacement first. A missing file, decode error or
+    // expired secret must leave the current clipboard untouched.
+    auto mime = std::make_unique<QMimeData>();
+    if (item->kind == ContextKind::Text || item->kind == ContextKind::Link) {
+        mime->setText(QString::fromUtf8(bytes.constData(), bytes.size()));
+    } else if (item->kind == ContextKind::Image) {
+        QBuffer buffer;
+        buffer.setData(bytes);
+        if (!buffer.open(QIODevice::ReadOnly)) return fail(tr("Cannot read the saved image."));
+        QImageReader reader(&buffer, "PNG");
+        const auto size = reader.size();
+        if (!size.isValid() || size.isEmpty() || size.width() > kImageDimensionLimit ||
+            size.height() > kImageDimensionLimit || qint64(size.width()) * size.height() > kImagePixelLimit)
+            return fail(tr("Cannot read the saved image."));
+        const auto image = reader.read();
+        if (!admitImage(image)) return fail(tr("Cannot read the saved image."));
+        mime->setImageData(image);
+        mime->setData("image/png", bytes);
+    } else if (item->kind == ContextKind::File || item->kind == ContextKind::Folder) {
+        QList<QUrl> urls;
+        const auto paths = QJsonDocument::fromJson(bytes).object().value("paths").toArray();
+        if (paths.isEmpty()) return fail(tr("This item is no longer available."));
+        for (const auto& path : paths) {
+            const QFileInfo file(path.toString());
+            if (!file.isAbsolute() || file.isSymLink() || !file.isReadable() ||
+                (!file.isFile() && !file.isDir()))
+                return fail(tr("A source file is unavailable. The clipboard was not changed."));
+            urls.append(QUrl::fromLocalFile(file.absoluteFilePath()));
+        }
+        mime->setUrls(urls);
+#ifdef Q_OS_LINUX
+        QByteArray gnome("copy");
+        for (const auto& url : urls) gnome += "\n" + url.toEncoded();
+        mime->setData("x-special/gnome-copied-files", gnome);
+#endif
+    } else return fail(tr("This item is no longer available."));
+    // A late PNG job must not appear as a newer copy.
+    ++m_clipboardRevision;
+    m_pendingClipboardImage.reset();
+    QScopedValueRollback<bool> restoring(m_ignoreClipboardChanges, true);
+    m_clipboard->setMimeData(mime.release(), QClipboard::Clipboard);
+    return true;
 }
 
 QStringList WorkflowStore::capabilities() const
@@ -279,11 +358,22 @@ QByteArray WorkflowStore::fetchContextPayload(const QString& contextId) const
     }
 
     QFile file(item->payloadRef);
-    if (!file.open(QIODevice::ReadOnly)) {
-        return QByteArray();
+    // A missing, replaced or truncated asset must never be pasted silently.
+    const QFileInfo info(file);
+    if (item->expiresAt <= QDateTime::currentDateTimeUtc() || info.isSymLink() ||
+        !info.isFile() || !file.open(QIODevice::ReadOnly)) return {};
+    const auto size = file.size();
+    if (size < 0 || size > 32LL * 1024 * 1024 ||
+        ((item->kind == ContextKind::Text || item->kind == ContextKind::Link ||
+          item->kind == ContextKind::Image) && size != item->byteSize)) return {};
+    auto payload = file.read(size + 1);
+    if (payload.size() != size || file.error() != QFileDevice::NoError ||
+        (item->managedPayload && signatureFor(payload) != item->payloadDigest)) {
+        // Let the same original content be captured again after a failed restore.
+        if (item == &m_history.constFirst()) m_lastSignature.clear();
+        return {};
     }
-
-    return file.readAll();
+    return payload;
 }
 
 const ContextItem* WorkflowStore::contextById(const QString& contextId) const
@@ -343,7 +433,7 @@ void WorkflowStore::recordLogLine(const QString& line)
     static const QRegularExpression transferFailedExpr(
         QStringLiteral("drop file failed: (.+)$"));
     static const QRegularExpression remotePreparedExpr(
-        QStringLiteral("remote clipboard source prepared: session=([^ ]+) items=(\\d+)"));
+        QStringLiteral("(?:remote clipboard source prepared|cached local file clipboard for transfer on the active remote screen): session=([^ ]+) items=(\\d+)"));
     static const QRegularExpression remotePrefetchExpr(
         QStringLiteral("remote clipboard prefetch started: direction=([^ ]+) items=(\\d+)(?: target=(.+))?"));
     static const QRegularExpression remoteReceivedExpr(
@@ -538,13 +628,13 @@ bool WorkflowStore::queueImageContext(const QImage& image, bool screenshot, QStr
             BoundedImageBuffer buffer(&data);
             if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG") || data.isEmpty()) { return; }
             QSaveFile file(payload);
-            if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() ||
+            if (!openPrivatePayload(file) || file.write(data) != data.size() ||
                 QThread::currentThread()->isInterruptionRequested() || !file.commit()) { return; }
             result->item.payloadRef = payload;
             result->item.managedPayload = true;
             result->item.byteSize = data.size();
-            result->signature = QStringLiteral("image:%1").arg(QString::fromLatin1(
-                QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex()));
+            result->item.payloadDigest = signatureFor(data);
+            result->signature = QStringLiteral("image:") + result->item.payloadDigest;
             if (!QThread::currentThread()->isInterruptionRequested() &&
                 writeImageFile(preview, image.scaled(320, 240, Qt::KeepAspectRatio, Qt::SmoothTransformation))) {
                 result->item.previewRef = preview;
@@ -591,10 +681,8 @@ void WorkflowStore::handleClipboardChanged()
     if (!m_appConfig->getWorkflowEnabled() || m_ignoreClipboardChanges || m_clipboard == nullptr) {
         return;
     }
-    if (m_runtimeMode == WorkflowRuntimeMode::Dormant && m_interactiveSessionDepth == 0) {
-        return;
-    }
-
+    // A new change is activity for explicitly enabled history. Never read on
+    // startup or on a timer, and never capture while history is disabled.
     consumeClipboardMime(m_clipboard->mimeData());
 }
 
@@ -631,13 +719,14 @@ void WorkflowStore::evaluateRuntimeMode()
     setRuntimeModeInternal(WorkflowRuntimeMode::Active);
 }
 
-ContextItem WorkflowStore::buildTextContext(const QString& text)
+ContextItem WorkflowStore::buildTextContext(const QString& text, const QByteArray& bytes,
+                                           const QString& digest)
 {
     ContextItem item;
     item.id = newContextId();
     item.sourceDevice = currentSourceDevice();
     item.kind = looksLikeUrl(text) ? ContextKind::Link : ContextKind::Text;
-    item.byteSize = text.toUtf8().size();
+    item.byteSize = bytes.size();
     item.mimeType = item.kind == ContextKind::Link
         ? QStringLiteral("text/uri-list")
         : QStringLiteral("text/plain");
@@ -648,13 +737,14 @@ ContextItem WorkflowStore::buildTextContext(const QString& text)
     item.createdAt = QDateTime::currentDateTimeUtc();
     if (item.sensitivity == SensitivityLevel::Sensitive) {
         item.expiresAt = item.createdAt.addSecs(kSensitivePayloadTtlSeconds);
-        item.payloadAvailable = storeSensitivePayload(item.id, text.toUtf8(), item.expiresAt);
+        item.payloadAvailable = storeSensitivePayload(item.id, bytes, item.expiresAt);
     }
     else {
         item.expiresAt = item.createdAt.addDays(7);
-        item.payloadRef = writeTextPayload(
+        item.payloadDigest = digest;
+        item.payloadRef = writeBinaryPayload(
             item.id,
-            text,
+            bytes,
             item.kind == ContextKind::Link ? QStringLiteral(".url.txt") : QStringLiteral(".txt"));
         item.payloadAvailable = !item.payloadRef.isEmpty();
         item.managedPayload = item.payloadAvailable;
@@ -683,6 +773,7 @@ ContextItem WorkflowStore::buildImageContext(const QImage& image)
         return item;
     }
     item.byteSize = data.size();
+    item.payloadDigest = signatureFor(data);
     item.payloadRef = writeBinaryPayload(item.id, data, QStringLiteral(".png"));
     if (item.payloadRef.isEmpty()) {
         return item;
@@ -701,19 +792,19 @@ ContextItem WorkflowStore::buildUrlsContext(const QList<QUrl>& urls)
     bool hasFolders = false;
     qint64 byteSize = 0;
 
+    if (urls.size() > 1024) return {};
     for (const QUrl& url : urls) {
+        if (!url.isValid() || url.isEmpty()) return {};
         if (!url.isLocalFile()) {
-            if (url.isValid()) {
-                remoteUrls << url.toString();
-            }
+            remoteUrls << url.toString();
             continue;
         }
-
-        const QString localPath = url.toLocalFile();
+        if (!url.host().isEmpty() && url.host().compare("localhost", Qt::CaseInsensitive)) return {};
+        QUrl localUrl(url);
+        localUrl.setHost(QString());
+        const QString localPath = localUrl.toLocalFile();
         QFileInfo info(localPath);
-        if (!info.exists()) {
-            continue;
-        }
+        if (!info.isAbsolute() || info.isSymLink() || !info.exists() || (!info.isFile() && !info.isDir())) return {};
 
         localPaths << info.absoluteFilePath();
         if (info.isDir()) {
@@ -724,8 +815,12 @@ ContextItem WorkflowStore::buildUrlsContext(const QList<QUrl>& urls)
         }
     }
 
-    if (localPaths.isEmpty() && !remoteUrls.isEmpty()) {
-        return buildTextContext(remoteUrls.first());
+    if (!localPaths.isEmpty() && !remoteUrls.isEmpty()) return {};
+    if (localPaths.isEmpty()) {
+        if (remoteUrls.isEmpty()) return {};
+        const auto text = remoteUrls.join(QLatin1Char('\n'));
+        const auto bytes = text.toUtf8();
+        return buildTextContext(text, bytes, signatureFor(bytes));
     }
 
     return buildPathContext(localPaths, hasFolders, byteSize);
@@ -755,12 +850,14 @@ ContextItem WorkflowStore::buildPathContext(const QStringList& paths, bool hasFo
     item.sourceDevice = currentSourceDevice();
     item.kind = hasFolders ? ContextKind::Folder : ContextKind::File;
     item.summary = summarizePaths(paths, hasFolders);
+    item.pathCount = paths.size();
+    if (!paths.isEmpty()) item.firstFileName = QFileInfo(paths.front()).fileName();
     item.byteSize = knownBytes;
     item.mimeType = QStringLiteral("application/x-weave-path-manifest");
     item.sensitivity = SensitivityLevel::Normal;
     item.createdAt = QDateTime::currentDateTimeUtc();
     item.expiresAt = item.createdAt.addDays(14);
-    item.payloadRef = writeJsonPayload(item.id, paths);
+    item.payloadRef = writeJsonPayload(item, paths);
     item.payloadAvailable = !item.payloadRef.isEmpty();
     item.managedPayload = item.payloadAvailable;
     return item;
@@ -780,21 +877,26 @@ void WorkflowStore::consumeClipboardMime(const QMimeData* mimeData)
     ContextItem item;
     QString signature;
 
-    if (mimeData->hasUrls() && !mimeData->urls().isEmpty()) {
-        item = buildUrlsContext(mimeData->urls());
-        QStringList paths;
-        QStringList remoteUrls;
-        for (const QUrl& url : mimeData->urls()) {
-            if (url.isLocalFile()) {
-                paths << url.toLocalFile();
-            }
-            else if (url.isValid()) {
-                remoteUrls << url.toString();
-            }
+    // Respect clipboard providers that explicitly mark data as private. A
+    // non-history copy must still supersede an earlier in-flight image.
+    for (const auto& type : mimeData->formats()) {
+        if (type.contains("org.nspasteboard.ConcealedType",Qt::CaseInsensitive) ||
+            type.contains("org.nspasteboard.TransientType",Qt::CaseInsensitive) ||
+            (type == "application/x-kde-passwordManagerHint" && mimeData->data(type) == "secret"))
+            return;
+    }
+    const auto urls = mimeData->hasUrls() ? mimeData->urls() : QList<QUrl>();
+    if (!urls.isEmpty()) {
+        item = buildUrlsContext(urls);
+        if (item.id.isEmpty()) {
+            recordReceipt({}, "clipboard_files", "Skipped",
+                          "Cannot use every file in this selection. Copy the original files again.", false);
+            return;
         }
-        signature = QStringLiteral("urls:%1").arg(paths.isEmpty()
-            ? remoteUrls.join(QStringLiteral("||"))
-            : joinPathsSignature(paths));
+        // Preserve ordering and boundaries, even for names containing delimiters.
+        QJsonArray entries;
+        for (const QUrl& url : urls) entries.append(url.toString(QUrl::FullyEncoded));
+        signature = "urls:" + signatureFor(QJsonDocument(entries).toJson(QJsonDocument::Compact));
     }
     else if (mimeData->hasImage()) {
         const QImage image = qvariant_cast<QImage>(mimeData->imageData());
@@ -821,27 +923,20 @@ void WorkflowStore::consumeClipboardMime(const QMimeData* mimeData)
         return;
     }
     else if (mimeData->hasText()) {
-        const QString text = normalizePathLikeText(mimeData->text());
-        if (text.isEmpty()) {
+        // Plain text can be a command, quoted path or indented source code.
+        // Only an actual URL/file selection has file semantics.
+        const QString text = mimeData->text();
+        if (text.isEmpty()) return;
+        const QByteArray bytes = text.toUtf8();
+        if (bytes.size() > 32 * 1024 * 1024) {
+            recordReceipt({}, "clipboard_text", "Skipped", "Text is too large for local history.", false);
             return;
         }
-
-        if (looksLikeExistingPath(text)) {
-            item = buildPathContext(QStringList{text});
-            signature = QStringLiteral("path:%1").arg(text);
-        }
-        else {
-            item = buildTextContext(text);
-            if (item.sensitivity == SensitivityLevel::Sensitive) {
-                const QByteArray fingerprint = QCryptographicHash::hash(
-                    text.toUtf8(), QCryptographicHash::Sha256).toHex();
-                signature = QStringLiteral("sensitive:%1:%2")
-                    .arg(contextKindText(item.kind), QString::fromLatin1(fingerprint));
-            }
-            else {
-                signature = QStringLiteral("text:%1:%2").arg(contextKindText(item.kind), text.left(512));
-            }
-        }
+        const bool sensitive = detectSensitivity(text) == SensitivityLevel::Sensitive;
+        const auto digest = signatureFor(bytes);
+        signature = (sensitive ? "sensitive:" : "text:") + digest;
+        if (isCurrentDuplicate(signature)) return;
+        item = buildTextContext(text, bytes, digest);
     }
     else {
         return;
@@ -858,9 +953,20 @@ void WorkflowStore::consumeClipboardMime(const QMimeData* mimeData)
     addContextItem(item, signature);
 }
 
+bool WorkflowStore::isCurrentDuplicate(const QString& signature) const
+{
+    if (m_history.isEmpty() || m_lastSignature != signature) return false;
+    const auto& item = m_history.first();
+    if (!item.payloadAvailable || item.expiresAt <= QDateTime::currentDateTimeUtc()) return false;
+    if (item.sensitivity == SensitivityLevel::Sensitive) return m_sensitivePayloads.contains(item.id);
+    const QFileInfo file(item.payloadRef);
+    return file.isFile() && !file.isSymLink() &&
+        (item.kind == ContextKind::File || item.kind == ContextKind::Folder || file.size() == item.byteSize);
+}
+
 void WorkflowStore::addContextItem(ContextItem item, const QString& signature)
 {
-    if (signature == m_lastSignature) {
+    if (isCurrentDuplicate(signature)) {
         removeManagedAssets(item);
         return;
     }
@@ -917,9 +1023,6 @@ void WorkflowStore::addSuggestionsForItem(const ContextItem& item)
         break;
     case ContextKind::Text:
         addSuggestion(QStringLiteral("save_to_inbox"), 0.78, item.sensitivity == SensitivityLevel::Sensitive);
-        if (looksLikeExistingPath(item.summary)) {
-            addSuggestion(QStringLiteral("reveal_in_folder"), 0.64);
-        }
         break;
     case ContextKind::Unknown:
     default:
@@ -1058,10 +1161,7 @@ QString WorkflowStore::newContextId() const
 
 QString WorkflowStore::currentSourceDevice() const
 {
-    if (!m_peerDeviceHint.isEmpty()) {
-        return m_peerDeviceHint;
-    }
-
+    // The local pasteboard alone does not identify the original sender.
     return m_appConfig->screenName();
 }
 
@@ -1072,23 +1172,18 @@ QString WorkflowStore::storageFilePath(const QString& subDir, const QString& id,
     return QDir(directory).filePath(id + suffix);
 }
 
-QString WorkflowStore::writeTextPayload(const QString& id, const QString& text, const QString& suffix)
-{
-    return writeBinaryPayload(id, text.toUtf8(), suffix);
-}
-
 QString WorkflowStore::writeBinaryPayload(const QString& id, const QByteArray& data, const QString& suffix)
 {
     const QString filePath = storageFilePath(QStringLiteral("payload"), id, suffix);
     QSaveFile file(filePath);
-    if (!file.open(QIODevice::WriteOnly)) {
+    if (!openPrivatePayload(file)) {
         return QString();
     }
 
     return file.write(data) == data.size() && file.commit() ? filePath : QString();
 }
 
-QString WorkflowStore::writeJsonPayload(const QString& id, const QStringList& paths)
+QString WorkflowStore::writeJsonPayload(ContextItem& item, const QStringList& paths)
 {
     QJsonObject root;
     QJsonArray items;
@@ -1099,10 +1194,9 @@ QString WorkflowStore::writeJsonPayload(const QString& id, const QStringList& pa
     root.insert(QStringLiteral("paths"), items);
     root.insert(QStringLiteral("createdAt"), QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
 
-    return writeBinaryPayload(
-        id,
-        QJsonDocument(root).toJson(QJsonDocument::Compact),
-        QStringLiteral(".json"));
+    const auto bytes = QJsonDocument(root).toJson(QJsonDocument::Compact);
+    item.payloadDigest = signatureFor(bytes);
+    return writeBinaryPayload(item.id, bytes, QStringLiteral(".json"));
 }
 
 QString WorkflowStore::writePreviewImage(const QString& id, const QImage& image)
@@ -1114,9 +1208,12 @@ QString WorkflowStore::writePreviewImage(const QString& id, const QImage& image)
 
 QString WorkflowStore::summarizeText(const QString& text) const
 {
-    QString summary = text.simplified();
+    QString summary = text.left(1024).simplified();
+    if (summary.isEmpty()) return tr("Whitespace");
     if (summary.size() > 320) {
-        summary = summary.left(317) + QStringLiteral("...");
+        QTextBoundaryFinder boundary(QTextBoundaryFinder::Grapheme, summary);
+        boundary.setPosition(318);
+        summary = summary.left(qMax(0, boundary.toPreviousBoundary())) + QStringLiteral("...");
     }
     return summary;
 }
@@ -1184,25 +1281,11 @@ SensitivityLevel WorkflowStore::detectSensitivity(const QString& text) const
 
 bool WorkflowStore::looksLikeUrl(const QString& text) const
 {
-    const QUrl url = QUrl::fromUserInput(text.trimmed());
-    return url.isValid() && !url.scheme().isEmpty() &&
-           (url.scheme().startsWith(QStringLiteral("http")) ||
-            url.scheme() == QStringLiteral("file"));
-}
-
-bool WorkflowStore::looksLikeExistingPath(const QString& text) const
-{
-    const QString candidate = normalizePathLikeText(text);
-    if (candidate.isEmpty()) {
-        return false;
-    }
-
-    if (candidate.startsWith(QStringLiteral("file://"))) {
-        const QUrl url(candidate);
-        return url.isLocalFile() && QFileInfo(url.toLocalFile()).exists();
-    }
-
-    return QFileInfo(candidate).exists();
+    if (text.size() > 8192 || text.contains('\n') || text.contains('\r') ||
+        text != text.trimmed()) return false;
+    const QUrl url(text, QUrl::StrictMode);
+    return url.isValid() && !url.host().isEmpty() &&
+        (url.scheme() == "http" || url.scheme() == "https");
 }
 
 bool WorkflowStore::storeSensitivePayload(const QString& contextId,

@@ -18,7 +18,7 @@
 
 #include "platform/OSXClipboardAnyTextConverter.h"
 
-#include <algorithm>
+
 
 //
 // OSXClipboardAnyTextConverter
@@ -52,35 +52,23 @@ std::string OSXClipboardAnyTextConverter::toIClipboard(const std::string& data) 
     return convertLinefeedToUnix(doToIClipboard(data));
 }
 
-static
-bool
-isLF(char ch)
-{
-    return (ch == '\n');
-}
-
-static
-bool
-isCR(char ch)
-{
-    return (ch == '\r');
-}
-
 std::string OSXClipboardAnyTextConverter::convertLinefeedToMacOS(const std::string& src)
 {
-    // note -- we assume src is a valid UTF-8 string
-    std::string copy = src;
-
-    std::replace_if(copy.begin(), copy.end(), isLF, '\r');
-
-    return copy;
+    // Modern Cocoa and Unix applications both use LF. Converting each LF to
+    // CR turned a Windows CRLF into two independent line breaks on round-trip.
+    return convertLinefeedToUnix(src);
 }
 
 std::string OSXClipboardAnyTextConverter::convertLinefeedToUnix(const std::string& src)
 {
-    std::string copy = src;
-
-    std::replace_if(copy.begin(), copy.end(), isCR, '\n');
-
-    return copy;
+    if (src.find('\r') == std::string::npos) return src;
+    std::string out;
+    out.reserve(src.size());
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        if (src[i] == '\r') {
+            if (i + 1 < src.size() && src[i+1] == '\n') ++i;
+            out.push_back('\n');
+        } else out.push_back(src[i]);
+    }
+    return out;
 }

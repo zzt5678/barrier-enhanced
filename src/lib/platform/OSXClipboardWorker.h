@@ -18,7 +18,7 @@ public:
     static OSXClipboardSnapshotResult readInProcess(OSXClipboard&, CFStringRef,
                                                    const std::function<bool()>&);
     ~OSXClipboardWorker();
-    void poll(UInt32 sequence);
+    void poll(UInt32 sequence, bool interactive = false, bool focused = true);
     // Cancels queued/preparing work and all notifications for this lifetime.
     // A native commit already admitted by its final check is not interruptible:
     // interrupting after Clear would leave an empty/partially filled board.

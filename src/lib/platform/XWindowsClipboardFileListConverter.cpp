@@ -98,20 +98,19 @@ bool parseUriList(const std::string& data,
             continue;
         }
 
-        if (gnomeCopiedFiles && firstLine) {
+        if (line[0] == '#') continue;
+        // Some file managers export this target as a raw URI list. Consume
+        // only an actual operation line, never the first selected file.
+        if (gnomeCopiedFiles && firstLine && (line == "copy" || line == "cut")) {
             payload.cut = (line == "cut");
             firstLine = false;
             continue;
         }
         firstLine = false;
 
-        if (line[0] == '#') {
-            continue;
-        }
-
         const std::string filePrefix = "file://";
         if (line.compare(0, filePrefix.size(), filePrefix) != 0) {
-            continue;
+            return false;
         }
 
         std::string path = line.substr(filePrefix.size());
@@ -119,8 +118,8 @@ bool parseUriList(const std::string& data,
         if (path.compare(0, localhostPrefix.size(), localhostPrefix) == 0) {
             path = path.substr(std::string("localhost").size());
         }
-        else if (!path.empty() && path[0] != '/') {
-            continue;
+        else if (path.empty() || path[0] != '/') {
+            return false;
         }
 
         const std::string decodedPath = percentDecode(path);

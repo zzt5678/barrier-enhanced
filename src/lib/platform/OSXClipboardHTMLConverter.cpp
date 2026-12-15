@@ -19,6 +19,7 @@
 #include "platform/OSXClipboardHTMLConverter.h"
 
 #include "base/Unicode.h"
+#include "platform/OSXClipboardTextConverter.h"
 
 OSXClipboardHTMLConverter::OSXClipboardHTMLConverter()
 {
@@ -42,50 +43,22 @@ OSXClipboardHTMLConverter::getOSXFormat() const
     return CFSTR("public.html");
 }
 
-std::string OSXClipboardHTMLConverter::convertString(const std::string& data,
-                                                     CFStringEncoding fromEncoding,
-                                                     CFStringEncoding toEncoding)
-{
-    CFStringRef stringRef = CFStringCreateWithCString(
-                                kCFAllocatorDefault,
-                                data.c_str(), fromEncoding);
-
-    if (stringRef == NULL) {
-        return {};
-    }
-
-    CFIndex buffSize;
-    CFRange entireString = CFRangeMake(0, CFStringGetLength(stringRef));
-
-    CFStringGetBytes(stringRef, entireString, toEncoding,
-        0, false, NULL, 0, &buffSize);
-
-    char* buffer = new char[buffSize];
-
-    if (buffer == NULL) {
-        CFRelease(stringRef);
-        return {};
-    }
-
-    CFStringGetBytes(stringRef, entireString, toEncoding,
-        0, false, (UInt8*)buffer, buffSize, NULL);
-
-    std::string result(buffer, buffSize);
-
-    delete[] buffer;
-    CFRelease(stringRef);
-
-    return result;
-}
-
 std::string OSXClipboardHTMLConverter::doFromIClipboard(const std::string& data) const
 {
-    return convertString(data, kCFStringEncodingUTF8,
-                CFStringGetSystemEncoding());
+    // Keep the wire's Unicode bytes. A locale encoding can stop halfway
+    // through an element and silently remove the remainder of the fragment.
+    return Unicode::isUTF8(data) ? data : std::string();
 }
 
 std::string OSXClipboardHTMLConverter::doToIClipboard(const std::string& data) const
 {
-    return convertString(data, CFStringGetSystemEncoding(),
-                kCFStringEncodingUTF8);
+    if (data.size() >= 2 && (data.compare(0, 2, "\xFF\xFE") == 0 ||
+                              data.compare(0, 2, "\xFE\xFF") == 0)) {
+        if (data.size() % 2) return {};
+        bool errors = false;
+        auto html = Unicode::UTF16ToUTF8(data, &errors);
+        return errors ? std::string() : html;
+    }
+    if (Unicode::isUTF8(data)) return data;
+    return OSXClipboardTextConverter().toIClipboard(data);
 }

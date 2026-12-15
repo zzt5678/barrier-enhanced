@@ -17,6 +17,7 @@
  */
 
 #include "platform/XWindowsClipboard.h"
+#include "barrier/RemoteFileClipboard.h"
 
 #include "platform/XWindowsClipboardTextConverter.h"
 #include "platform/XWindowsClipboardUCS2Converter.h"
@@ -37,6 +38,8 @@
 #include <cstdio>
 #include <cstring>
 #include <cctype>
+#include <map>
+#include <vector>
 #include <X11/Xatom.h>
 
 namespace {
@@ -315,7 +318,9 @@ XWindowsClipboard::addSimpleRequest(Window requestor,
             }
 
             IClipboard::EFormat clipboardFormat = converter->getFormat();
-            if (!m_added[clipboardFormat]) {
+            if (!m_added[clipboardFormat] ||
+                (isTextUriListTarget(m_display, target) &&
+                 (clipboardFormat == kText || (clipboardFormat == kPNG && m_added[kFileList])))) {
                 continue;
             }
 
@@ -677,25 +682,28 @@ XWindowsClipboard::icccmFillCache()
     std::string data;
     const bool targetsRead =
         icccmGetSelection(atomTargets, &target, &data) &&
-        (target == m_atomAtom || target == m_atomTargets);
+        (target == m_atomAtom || target == m_atomTargets) &&
+        data.size() % sizeof(Atom) == 0;
     if (!targetsRead) {
         LOG((CLOG_DEBUG1 "selection doesn't support TARGETS"));
-        data = "";
-        XWindowsUtil::appendAtomData(data, XA_STRING);
+        data.clear();
     }
 
-    XWindowsUtil::convertAtomProperty(data);
-    const Atom* targets = reinterpret_cast<const Atom*>(data.data()); // TODO: Safe?
     const UInt32 numTargets = data.size() / sizeof(Atom);
-    LOG((CLOG_DEBUG "  available targets: %s", XWindowsUtil::atomsToString(m_display, targets, numTargets).c_str()));
+    std::vector<Atom> targets(numTargets);
+    if (!data.empty()) std::memcpy(targets.data(), data.data(), data.size());
+    LOGC(numTargets, (CLOG_DEBUG "  available targets: %s", XWindowsUtil::atomsToString(m_display, targets.data(), numTargets).c_str()));
 
     bool advertisedSupportedTarget = false;
     bool formatRead = false;
+    std::map<Atom, std::string> selections;
 
-    // Read advertised formats first so a slow owner cannot spend the whole
-    // deadline on compatibility probes. Then probe omitted formats because
-    // several common owners under-report conversions in TARGETS.
+    // Some owners echo the same bytes for every requested MIME type.
+    // Never turn an ordinary string into HTML or a file selection by
+    // probing an unadvertised target. Keep a plain-text fallback for
+    // legacy owners without a usable TARGETS response.
     for (int pass = 0; pass < 2; ++pass) {
+        if (pass && (formatRead || advertisedSupportedTarget)) break;
         const bool probeAdvertised = pass == 0;
         for (ConverterList::const_iterator index = m_converters.begin();
                                     index != m_converters.end(); ++index) {
@@ -714,14 +722,29 @@ XWindowsClipboard::icccmFillCache()
             }
 
             const Atom target = converter->getAtom();
-            Atom actualTarget;
-            std::string targetData;
-            if (!icccmGetSelection(target, &actualTarget, &targetData)) {
-                LOG((CLOG_DEBUG1 "  no data for target %s", XWindowsUtil::atomToString(m_display, target).c_str()));
-                continue;
+            const bool uriList = isTextUriListTarget(m_display, target);
+            if (!advertised && (converter->getFormat() != kText || uriList)) continue;
+            // File paths, file metadata and a PNG preview must all describe
+            // the same selection. Request each URI target at most once.
+            std::string scratch;
+            const std::string* raw = &scratch;
+            if (uriList) {
+                auto entry = selections.emplace(target, std::string());
+                if (entry.second) {
+                    Atom actualTarget;
+                    if (!icccmGetSelection(target, &actualTarget, &entry.first->second) ||
+                        entry.first->second.size() > RemoteFileClipboard::kMaxNativeFileSelectionBytes)
+                        std::string().swap(entry.first->second);
+                }
+                raw = &entry.first->second;
+                if (raw->empty()) continue;
             }
-            formatRead = true;
+            else {
+                Atom actualTarget;
+                if (!icccmGetSelection(target, &actualTarget, &scratch)) continue;
+            }
 
+            const auto& targetData = *raw;
             IClipboard::EFormat format = converter->getFormat();
             std::string convertedData = converter->toIClipboard(targetData);
             if (!shouldStoreConvertedClipboardData(
@@ -730,7 +753,8 @@ XWindowsClipboard::icccmFillCache()
                 continue;
             }
 
-            m_data[format]  = convertedData;
+            formatRead = true;
+            m_data[format]  = std::move(convertedData);
             m_added[format] = true;
             LOG((CLOG_DEBUG "added format %d for target %s (%u %s)", format, XWindowsUtil::atomToString(m_display, target).c_str(), targetData.size(), targetData.size() == 1 ? "byte" : "bytes"));
         }
@@ -770,8 +794,10 @@ XWindowsClipboard::icccmGetTime() const
     Atom actualTarget;
     std::string data;
     if (icccmGetSelection(m_atomTimestamp, &actualTarget, &data) &&
-        actualTarget == m_atomInteger) {
-        Time time = *reinterpret_cast<const Time*>(data.data());
+        actualTarget == m_atomInteger && data.size() == sizeof(::Time)) {
+        ::Time native = 0;
+        std::memcpy(&native, data.data(), sizeof(native));
+        const Time time = static_cast<Time>(native);
         LOG((CLOG_DEBUG1 "got ICCCM time %d", time));
         return time;
     }
@@ -1041,9 +1067,10 @@ XWindowsClipboard::insertMultipleReply(Window requestor,
     }
 
     // data is a list of atom pairs:  target, property
-    XWindowsUtil::convertAtomProperty(data);
-    const Atom* targets = reinterpret_cast<const Atom*>(data.data());
+    if (data.size() % (2 * sizeof(Atom)) != 0) return false;
     const UInt32 numTargets = data.size() / sizeof(Atom);
+    std::vector<Atom> targets(numTargets);
+    if (!data.empty()) std::memcpy(targets.data(), data.data(), data.size());
 
     // add replies for each target
     bool changed = false;
@@ -1195,10 +1222,10 @@ XWindowsClipboard::sendReply(Reply* reply)
 
         // send INCR reply if incremental and we haven't replied yet
         if (useINCR && !reply->m_replied) {
-            UInt32 size = reply->m_data.size();
+            const unsigned long size = reply->m_data.size();
             if (!XWindowsUtil::setWindowProperty(m_display,
                                 reply->m_requestor, reply->m_property,
-                                &size, 4, m_atomINCR, 32)) {
+                                &size, sizeof(size), m_atomINCR, 32)) {
                 failed = true;
             }
         }
@@ -1209,6 +1236,8 @@ XWindowsClipboard::sendReply(Reply* reply)
             UInt32 size = reply->m_data.size() - reply->m_ptr;
             if (size > maxRequestSize)
                 size = maxRequestSize;
+            if (reply->m_format == 32) size -= size % sizeof(long);
+            if (reply->m_format == 16) size -= size % sizeof(short);
 
             // send it
             if (!XWindowsUtil::setWindowProperty(m_display,

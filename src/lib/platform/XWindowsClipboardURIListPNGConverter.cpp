@@ -10,9 +10,12 @@
 #include "platform/XWindowsClipboardURIListPNGConverter.h"
 
 #include "base/Log.h"
+#include "barrier/RemoteFileClipboard.h"
 #include "io/filesystem.h"
 
 #include <cctype>
+#include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <fstream>
@@ -71,36 +74,22 @@ std::string trimLine(std::string line)
     return line;
 }
 
-std::string firstLocalFileFromUriList(const std::string& uriList)
+std::string singleLocalFileFromUriList(const std::string& uriList)
 {
+    if (uriList.size() > RemoteFileClipboard::kMaxNativeFileSelectionBytes) return {};
     std::istringstream lines(uriList);
-    std::string line;
-
+    std::string line, selected;
     while (std::getline(lines, line)) {
         line = trimLine(line);
-        if (line.empty() || line[0] == '#') {
-            continue;
-        }
-
-        const std::string filePrefix = "file://";
-        if (line.compare(0, filePrefix.size(), filePrefix) != 0) {
-            continue;
-        }
-
-        std::string path = line.substr(filePrefix.size());
-        const std::string localhostPrefix = "localhost/";
-        if (path.compare(0, localhostPrefix.size(), localhostPrefix) == 0) {
-            path = path.substr(std::string("localhost").size());
-        }
-        else if (!path.empty() && path[0] != '/') {
-            // Remote file URIs are not safe to dereference as local paths.
-            continue;
-        }
-
-        return percentDecode(path);
+        if (line.empty() || line[0] == '#') continue;
+        if (!selected.empty() || line.compare(0, 7, "file://") != 0) return {};
+        std::string path = line.substr(7);
+        if (path.compare(0, 10, "localhost/") == 0) path.erase(0, 9);
+        if (path.empty() || path.front() != '/') return {};
+        selected = percentDecode(path);
+        if (!RemoteFileClipboard::validatePathUtf8ForAppend(0, 0, selected)) return {};
     }
-
-    return {};
+    return selected;
 }
 
 bool looksLikePng(const std::string& data)
@@ -169,34 +158,31 @@ std::string writePngUriFile(const std::string& png)
         return {};
     }
 
-    const std::string path = tempDirectory() +
-        "/barrier-clipboard-image-" +
-        std::to_string(static_cast<long long>(getpid())) +
-        "-" + stableContentId(png) + ".png";
-
-    try {
-        const barrier::fs::path imagePath = barrier::fs::u8path(path);
-        std::ofstream file;
-        barrier::open_utf8_path(file, imagePath, std::ios::out | std::ios::binary | std::ios::trunc);
-        if (!file.is_open()) {
-            LOG((CLOG_WARN "failed to create uri-list image file: %s", path.c_str()));
-            return {};
-        }
-
-        file.write(png.data(), static_cast<std::streamsize>(png.size()));
-        file.close();
-        if (!file) {
-            LOG((CLOG_WARN "failed to write uri-list image file: %s", path.c_str()));
-            return {};
-        }
-
-        LOG((CLOG_INFO "published image clipboard payload as uri-list file: %s", path.c_str()));
-        return "file://" + encodeFileUriPath(path) + "\r\n";
+    // Only publish a complete owner-only file. Repeated format requests
+    // must not truncate a previous URI while a file manager is reading it.
+    static const std::string folder = [] {
+        std::string dir = tempDirectory() + "/weave-images-XXXXXX";
+        return ::mkdtemp(&dir[0]) ? dir : std::string();
+    }();
+    if (folder.empty()) return {};
+    const auto path = folder + "/" + stableContentId(png) + ".png";
+    std::string stage = folder + "/.writing-XXXXXX";
+    const int fd = ::mkstemp(&stage[0]);
+    if (fd < 0) return {};
+    size_t written = 0;
+    while (written < png.size()) {
+        const auto n = ::write(fd, png.data() + written, png.size() - written);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        written += static_cast<size_t>(n);
     }
-    catch (const std::exception& e) {
-        LOG((CLOG_WARN "failed to publish uri-list image file %s: %s", path.c_str(), e.what()));
+    const bool complete = ::close(fd) == 0 && written == png.size();
+    if (!complete || ::rename(stage.c_str(), path.c_str()) != 0) {
+        ::unlink(stage.c_str());
+        LOG((CLOG_WARN "could not publish temporary PNG"));
         return {};
     }
+    return "file://" + encodeFileUriPath(path) + "\r\n";
 }
 
 std::string readPngFile(const std::string& path)
@@ -207,7 +193,7 @@ std::string readPngFile(const std::string& path)
 
     try {
         const barrier::fs::path imagePath = barrier::fs::u8path(path);
-        if (!barrier::fs::exists(imagePath) || !barrier::fs::is_regular_file(imagePath)) {
+        if (barrier::fs::is_symlink(imagePath) || !barrier::fs::is_regular_file(imagePath)) {
             LOG((CLOG_DEBUG "uri-list image path is not a regular file: %s", path.c_str()));
             return {};
         }
@@ -226,14 +212,13 @@ std::string readPngFile(const std::string& path)
             return {};
         }
 
-        std::string data;
+        // File managers also offer ordinary documents as text/uri-list. Peek
+        // at the signature before allocating and reading a potentially large file.
+        std::string data(8, '\0');
+        if (fileSize < data.size() || !file.read(&data[0], 8) || !looksLikePng(data)) return {};
         data.resize(static_cast<size_t>(fileSize));
-        file.read(&data[0], static_cast<std::streamsize>(data.size()));
-        if (!file || !looksLikePng(data)) {
-            LOG((CLOG_WARN "uri-list image file is not a PNG or could not be read: %s", path.c_str()));
+        if (data.size() > 8 && !file.read(&data[8], static_cast<std::streamsize>(data.size()-8)))
             return {};
-        }
-
         return data;
     }
     catch (const std::exception& e) {
@@ -280,7 +265,7 @@ XWindowsClipboardURIListPNGConverter::fromIClipboard(const std::string& png) con
 std::string
 XWindowsClipboardURIListPNGConverter::toIClipboard(const std::string& uriList) const
 {
-    const std::string path = firstLocalFileFromUriList(uriList);
+    const std::string path = singleLocalFileFromUriList(uriList);
     std::string png = readPngFile(path);
     if (!png.empty()) {
         LOG((CLOG_INFO "converted uri-list PNG file to image clipboard payload: %s", path.c_str()));

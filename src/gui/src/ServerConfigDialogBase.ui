@@ -565,6 +565,16 @@ Double click on a screen to edit its settings.</string>
             </property>
            </widget>
           </item>
+          <item row="7" column="0">
+           <widget class="QCheckBox" name="m_pCheckBoxClipboardFollowFocus">
+            <property name="text">
+             <string>Only share copies from the active device</string>
+            </property>
+            <property name="toolTip">
+             <string>Copy on the device you control, then move to another device to paste. Selecting text on Linux stays local.</string>
+            </property>
+           </widget>
+          </item>
          </layout>
         </widget>
        </item>

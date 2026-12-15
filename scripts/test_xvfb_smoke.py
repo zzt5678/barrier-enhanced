@@ -20,6 +20,14 @@ from PIL import Image
 from urllib.parse import urlparse, unquote
 
 
+MIXED_DISPLAYS = {
+    "right": ((2560, 1440), (1920, 1080), "left"),
+    "left": ((1280, 720), (2160, 3840), "right"),
+    "up": ((3840, 2160), (1080, 1920), "down"),
+    "down": ((1080, 1920), (2560, 1440), "up"),
+}
+
+
 def wait_for(predicate, description, timeout=12):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -39,7 +47,19 @@ def main():
                         help="Pause only the isolated client and verify hover backlog coalescing")
     parser.add_argument("--clipboard-policy", action="store_true",
                         help="Verify a device opt-out blocks both directions while input remains active")
+    parser.add_argument("--extended-clipboard", action="store_true",
+                        help="Test multilingual text in both directions and a multi-file selection")
+    parser.add_argument("--clipboard-focus", action="store_true",
+                        help="Run only the isolated foreground clipboard scenarios")
+    parser.add_argument("--mixed-resolution", choices=MIXED_DISPLAYS,
+                        help="Check native pointer positions across unequal X displays")
     args = parser.parse_args()
+    if args.mixed_resolution and (args.clipboard_focus or args.extended_clipboard or
+                                  args.clipboard_policy or args.motion_burst or args.file_mib):
+        parser.error("--mixed-resolution runs on its own pair of displays")
+    if args.clipboard_focus and (args.extended_clipboard or args.clipboard_policy or
+                                 args.motion_burst or args.file_mib):
+        parser.error("--clipboard-focus is a separate suite; only --cycles can be combined")
     if not 1 <= args.cycles <= 10000:
         parser.error("--cycles must be between 1 and 10000")
     if not 0 <= args.file_mib <= 64:
@@ -69,10 +89,10 @@ def main():
     def logs(name):
         return (root / (name + ".log")).read_text(errors="replace")
 
-    def xdisplay(name):
+    def xdisplay(name, size):
         read_fd, write_fd = os.pipe()
         try:
-            start(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", "800x600x24",
+            start(["Xvfb", "-displayfd", str(write_fd), "-screen", "0", f"{size[0]}x{size[1]}x24",
                    "-nolisten", "tcp", "-noreset"], name, pass_fds=(write_fd,))
             os.close(write_fd)
             write_fd = None
@@ -104,15 +124,22 @@ def main():
         return directory, fingerprint
 
     try:
-        server_env, client_env = xdisplay("server-x"), xdisplay("client-x")
+        direction = args.mixed_resolution or "right"
+        local_size, peer_size, back = MIXED_DISPLAYS.get(args.mixed_resolution,
+                                                         ((800, 600), (800, 600), "left"))
+        server_env = xdisplay("server-x", local_size)
+        client_env = xdisplay("client-x", peer_size)
         server_profile, server_fp = profile("server-profile")
         client_profile, client_fp = profile("client-profile")
         (server_profile / "SSL/Fingerprints/TrustedClients.txt").write_text(server_fp)
         (client_profile / "SSL/Fingerprints/TrustedServers.txt").write_text(server_fp)
         config = root / "server.conf"
         config.write_text("section: screens\n smoke-server:\n smoke-client:\nend\n"
-                          "section: links\n smoke-server:\n  right = smoke-client\n"
-                          " smoke-client:\n  left = smoke-server\nend\n")
+                          f"section: links\n smoke-server:\n  {direction} = smoke-client\n"
+                          f" smoke-client:\n  {back} = smoke-server\nend\n")
+        if args.clipboard_focus:
+            with config.open("a") as f:
+                f.write("section: options\n clipboardFollowFocus = true\nend\n")
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
@@ -138,9 +165,163 @@ def main():
         (server_profile / "SSL/Fingerprints/TrustedClients.txt").write_text(client_fp)
         if args.motion_burst:
             client_env["WEAVE_INPUT_TRACE_PREFIX"] = str(root / "motion-trace")
+        if args.extended_clipboard:
+            # A clipboard manager can already own the selection when Weave
+            # starts. Its pre-session data is not a new copy by this client.
+            previous = start(["xclip", "-selection", "clipboard", "-in", "-quiet"],
+                             "before-client-start", client_env, stdin=subprocess.PIPE)
+            previous.stdin.write(b"older-client-selection")
+            previous.stdin.close()
+            def seeded():
+                result = subprocess.run(["xclip", "-selection", "clipboard", "-out"],
+                                        env=client_env, capture_output=True, timeout=2)
+                return result.returncode == 0 and result.stdout == b"older-client-selection"
+            wait_for(seeded, "pre-session client clipboard")
         client = start(client_command, "client", client_env)
         wait_for(lambda: "connected to server" in logs("client"), "authenticated application handshake")
         report["checks"].append("mutually-trusted TLS application handshake")
+
+        def pointer(env):
+            fields = run(["xdotool", "getmouselocation", "--shell"], env).stdout.decode().splitlines()
+            values = dict(field.split("=", 1) for field in fields)
+            return [int(values["X"]), int(values["Y"])]
+
+        if args.mixed_resolution:
+            axis = 0 if direction in ("left", "right") else 1
+            sign = 1 if direction in ("right", "down") else -1
+            last, peer_last = local_size[1 - axis] - 1, peer_size[1 - axis] - 1
+            edge = local_size[axis] - 1 if sign > 0 else 0
+            entry = 16 if sign > 0 else peer_size[axis] - 1 - 16
+            report.update(direction=direction, local=local_size, peer=peer_size, samples=[])
+
+            def point(along, across):
+                return [along, across] if axis == 0 else [across, along]
+
+            def move(command, coords):
+                run(["xdotool", command, "--", *map(str, coords)], server_env)
+
+            def expect(env, expected, label):
+                try:
+                    wait_for(lambda: pointer(env) == expected, label, timeout=3)
+                except RuntimeError as error:
+                    raise RuntimeError(f"{label}: expected {expected}, observed {pointer(env)}") from error
+
+            samples = [0, 1, last // 4, last // 2, last * 3 // 4, last - 1, last]
+            for iteration in range(args.cycles):
+                for pixel in samples:
+                    mapped = (pixel * peer_last + last // 2) // last
+                    before = logs("server").count("target acknowledged committed input handoff")
+                    move("mousemove", point(local_size[axis] // 2, pixel))
+                    move("mousemove_relative", point(sign * local_size[axis], 0))
+                    wait_for(lambda: logs("server").count("target acknowledged committed input handoff")
+                             > before, "committed cross-screen movement")
+                    expect(client_env, point(entry, mapped), "peer pointer")
+                    # The physical X pointer on the source is parked while the peer owns input.
+                    move("mousemove_relative", point(-sign * 80, 0))
+                    expect(server_env, point(edge - sign * 16, pixel), "local return")
+                    if not iteration:
+                        report["samples"].append([pixel, mapped, pixel])
+                report["cycles_completed"] = iteration + 1
+            if "rolling back committed input" in logs("server") or client.poll() is not None:
+                raise RuntimeError("input handoff failed during display projection")
+            report["checks"].append("native pointer alignment and exact return at both corners and interior")
+            report["ok"] = True
+            return 0
+        if args.clipboard_focus:
+            wait_for(lambda: "weave clipboard focus 1" in logs("server") and
+                     "weave clipboard focus 1" in logs("client"), "focus option on both ends")
+            def paste(env, selection="clipboard", target="UTF8_STRING"):
+                try:
+                    p = subprocess.run(["xclip", "-selection", selection, "-out", "-target", target],
+                                       env=env, capture_output=True, timeout=1)
+                    return p.stdout if p.returncode == 0 else None
+                except subprocess.TimeoutExpired:
+                    return None
+
+            def copy(env, value, label, selection="clipboard", target="UTF8_STRING"):
+                p = start(["xclip", "-selection", selection, "-in", "-quiet", "-target", target],
+                          label, env, stdin=subprocess.PIPE)
+                p.stdin.write(value)
+                p.stdin.close()
+                wait_for(lambda: paste(env, selection, target) == value, "local owner " + label)
+
+            def cross(outbound):
+                marker = ("input backend committed enter sequence" if outbound else
+                          "input backend revoked source lease")
+                previous = logs("client").count(marker)
+                if outbound:
+                    run(["xdotool", "mousemove", "400", "300"], server_env)
+                run(["xdotool", "mousemove_relative", "--", "950" if outbound else "-950", "0"],
+                    server_env)
+                wait_for(lambda: logs("client").count(marker) > previous, "focus handoff")
+
+            def require_unchanged(env, value, label):
+                # Look for transient overwrites as well as the final value.
+                until = time.monotonic() + .35
+                while time.monotonic() < until:
+                    if paste(env) != value:
+                        raise RuntimeError(label)
+                    time.sleep(.02)
+
+            copy(server_env, b"server-A", "a")
+            copy(client_env, b"background", "inactive-before-entry")
+            require_unchanged(server_env, b"server-A", "inactive copy before entry displaced A")
+            cross(True)
+            wait_for(lambda: paste(client_env) == b"server-A", "first transfer after entry")
+            copy(client_env, b"client-B", "b")
+            copy(client_env, b"highlight", "highlight", "primary")
+            cross(False)
+            wait_for(lambda: paste(server_env) == b"client-B", "explicit client copy B")
+            if paste(server_env, "primary") == b"highlight":
+                raise RuntimeError("highlight escaped its X11 display")
+            copy(client_env, b"background-again", "inactive-after-return")
+            require_unchanged(server_env, b"client-B", "background copy after return displaced B")
+            report["checks"].append("foreground copies follow focus, highlights and background owners stay local")
+
+            # Exercise the other direction and a late, lower-priority local owner.
+            cross(True)
+            copy(client_env, b"foreground-B2", "b2")
+            copy(server_env, b"old-background", "background-source")
+            require_unchanged(client_env, b"foreground-B2", "inactive server displaced active copy")
+            cross(False)
+            wait_for(lambda: paste(server_env) == b"foreground-B2", "active B2 wins on return")
+
+            fixture = root / "选择 #1.txt"
+            fixture.write_text("中文 🧑‍💻\n", encoding="utf-8")
+            urls = (fixture.as_uri() + "\r\n").encode()
+            copy(server_env, urls, "focused-file", target="text/uri-list")
+            wait_for(lambda: "cached local file clipboard" in logs("server"), "focus file prefetch")
+            cross(True)
+            def file_ready():
+                value = paste(client_env, target="text/uri-list")
+                if not value:
+                    return False
+                paths = [Path(unquote(urlparse(line).path)).resolve()
+                         for line in value.decode().splitlines() if line]
+                return (len(paths) == 1 and root in paths[0].parents and paths[0] != fixture and
+                        paths[0].is_file() and paths[0].read_bytes() == fixture.read_bytes())
+            wait_for(file_ready, "focused file clipboard transfer")
+            report["checks"].append("explicit file selection arrived with identical bytes")
+            copy(client_env, b"after-file", "after-file")
+            cross(False)
+            wait_for(lambda: paste(server_env) == b"after-file", "return after file transfer")
+
+            for i in range(args.cycles):
+                suffix = ("中文 👋\tcode\n" * 30000 if i % 5 == 4 else "") + "  "
+                a = ("A-" + str(i) + suffix).encode()
+                b = ("B-" + str(i) + suffix).encode()
+                copy(server_env, a, "out-" + str(i))
+                cross(True)
+                wait_for(lambda: paste(client_env) == a, "new server clipboard", 3)
+                copy(client_env, b, "return-" + str(i))
+                cross(False)
+                wait_for(lambda: paste(server_env) == b, "new client clipboard", 3)
+                report["cycles_completed"] = i + 1
+            if "snapshot was rejected" in logs("client") or "missequenced" in logs("server"):
+                raise RuntimeError("clipboard conflict during rapid handoffs")
+            report["checks"].append("alternating large and short copies followed handoffs without rejection")
+            report["ok"] = True
+            return 0
         token = "weave-isolated-clipboard-" + root.name
         clipboard = start(["xclip", "-selection", "clipboard", "-in", "-quiet"], "clipboard-owner", server_env,
                           stdin=subprocess.PIPE)
@@ -150,10 +331,6 @@ def main():
         run(["xdotool", "mousemove_relative", "--", "450", "0"], server_env)
         wait_for(lambda: 'switch from "smoke-server" to "smoke-client"' in logs("server"), "cross-screen movement")
         report["checks"].append("mouse entered client")
-        def pointer(env):
-            fields = run(["xdotool", "getmouselocation", "--shell"], env).stdout.decode().splitlines()
-            values = dict(field.split("=", 1) for field in fields)
-            return [int(values["X"]), int(values["Y"])]
         initial_pointer = pointer(client_env)
         run(["xdotool", "mousemove_relative", "--", "40", "0"], server_env)
         wait_for(lambda: pointer(client_env) != initial_pointer, "client X pointer moved")
@@ -187,6 +364,71 @@ def main():
                 return False
         wait_for(clipboard_matches, "exact clipboard publication")
         report["checks"].append("exact text clipboard propagated")
+        if args.extended_clipboard:
+            # Only the private Xvfb displays created in this run own these selections.
+            def set_text(env, value, label):
+                owner = start(["xclip", "-selection", "clipboard", "-in", "-quiet"],
+                              label, env, stdin=subprocess.PIPE)
+                owner.stdin.write(value.encode("utf-8"))
+                owner.stdin.close()
+            def matches_text(env, value):
+                try:
+                    data = subprocess.run(["xclip", "-selection", "clipboard", "-out"],
+                                          env=env, capture_output=True, timeout=1)
+                    return data.returncode == 0 and data.stdout == value.encode("utf-8")
+                except subprocess.TimeoutExpired:
+                    return False
+            code = '  def show():\n\tprint("中文 🧑‍💻")\n\n' + 'x' * 4096 + '  \n'
+            for n in (1,2):
+                value = code + str(n) + '\n  '
+                set_text(server_env, value, "multi-text-"+str(n))
+                wait_for(lambda: matches_text(client_env, value), "Unicode code with common prefix")
+            report["checks"].append("common-prefix edits, indentation, Unicode and final spaces preserved")
+            def offered(env):
+                return set(run(["xclip", "-selection", "clipboard", "-target", "TARGETS", "-out"],
+                               env).stdout.decode().splitlines())
+            extras = {"text/html", "application/x-moz-nativehtml", "image/png",
+                      "text/uri-list", "x-special/gnome-copied-files"}
+            unexpected = offered(client_env) & extras
+            if unexpected:
+                raise RuntimeError("Plain text gained unrequested formats: " + str(sorted(unexpected)))
+            literal_file = root / "this-is-plain-text.txt"
+            literal_file.write_text("never export this file from a plain-text copy", encoding="utf-8")
+            literal = literal_file.as_uri()
+            set_text(server_env, literal, "literal-uri-text")
+            wait_for(lambda: matches_text(client_env, literal), "literal file URI remains plain text")
+            if offered(client_env) & extras or "cached local file clipboard" in logs("server"):
+                raise RuntimeError("Literal file URI became a file selection")
+            report["checks"].append("plain text including a literal file URI did not acquire HTML or file targets")
+            if ("preserving unsent local clipboard" in logs("client") or
+                    "clipboard 0 snapshot was rejected" in logs("client") or
+                    'ignored screen "smoke-client" grab of clipboard 0' in logs("server")):
+                raise RuntimeError("Pre-session client clipboard raced the initial server copy")
+            report["checks"].append("pre-session client clipboard did not race the initial server copy")
+            rich = "<strong>中文 👋</strong><br>  αβ".encode("utf-8")
+            rich_owner = start(["xclip", "-selection", "clipboard", "-target", "text/html", "-in", "-quiet"],
+                               "rich-owner", server_env, stdin=subprocess.PIPE)
+            rich_owner.stdin.write(rich)
+            rich_owner.stdin.close()
+            def matches_html():
+                result = subprocess.run(["xclip", "-selection", "clipboard", "-target", "text/html", "-out"],
+                                        env=client_env, capture_output=True, timeout=1)
+                return result.returncode == 0 and result.stdout == rich
+            wait_for(matches_html, "explicitly offered UTF-8 HTML")
+            report["checks"].append("explicitly offered UTF-8 HTML preserved")
+            long_code = ("   中文 🧑‍💻\tline\n" * 14000) + "  end  "
+            set_text(server_env, long_code, "incremental-text")
+            wait_for(lambda: matches_text(client_env, long_code), "incremental UTF-8 clipboard")
+            report["incremental_text_bytes"] = len(long_code.encode("utf-8"))
+            report["checks"].append("long text preserved through X11 incremental transfer")
+            reverse = '"回传 🐈"\n\tαβ\n'
+            set_text(client_env, reverse, "reverse-text")
+            run(["xdotool", "mousemove_relative", "--", "-900", "0"], server_env)
+            wait_for(lambda: matches_text(server_env, reverse), "reverse Unicode clipboard")
+            report["checks"].append("reverse Unicode clipboard propagated")
+            run(["xdotool", "mousemove_relative", "--", "900", "0"], server_env)
+            wait_for(lambda: logs("server").count('switch from "smoke-server" to "smoke-client"') >= 2,
+                     "return to client after reverse copy")
         fixture = Image.new("RGB", (64, 48))
         fixture.putdata([((x * 17) % 256, (y * 29) % 256, ((x + y) * 11) % 256)
                          for y in range(48) for x in range(64)])
@@ -216,21 +458,42 @@ def main():
         report["file_bytes"] = len(content)
         report["file_sha256"] = hashlib.sha256(content).hexdigest()
         source.write_bytes(content)
+        selected = [source]
+        if args.extended_clipboard:
+            empty = root / "空白 #100%.txt"
+            empty.write_bytes(b"")
+            folder = root / "资料 & 报告"
+            folder.mkdir()
+            (folder / "笔记 🐈.md").write_text("精确传输", encoding="utf-8")
+            selected += [empty, folder]
         file_owner = start(["xclip", "-selection", "clipboard", "-target", "text/uri-list", "-in", "-quiet"],
                            "file-owner", server_env, stdin=subprocess.PIPE)
-        file_owner.stdin.write((source.as_uri() + "\r\n").encode())
+        file_owner.stdin.write("".join(p.as_uri() + "\r\n" for p in selected).encode())
         file_owner.stdin.close()
         wait_for(lambda: "cached local file clipboard" in logs("server"), "file clipboard captured")
         run(["xdotool", "mousemove_relative", "--", "-900", "0"], server_env)
-        wait_for(lambda: 'switch from "smoke-client" to "smoke-server"' in logs("server"), "return before file paste")
+        wait_for(lambda: logs("server").count('switch from "smoke-client" to "smoke-server"') >=
+                 (2 if args.extended_clipboard else 1), "return before file paste")
         run(["xdotool", "mousemove_relative", "--", "900", "0"], server_env)
-        wait_for(lambda: logs("server").count('switch from "smoke-server" to "smoke-client"') >= 2,
-                 "reenter for file paste")
+        wait_for(lambda: logs("server").count('switch from "smoke-server" to "smoke-client"') >=
+                 (3 if args.extended_clipboard else 2), "reenter for file paste")
         def file_matches():
             try:
                 result = subprocess.run(["xclip", "-selection", "clipboard", "-target", "text/uri-list", "-out"],
                                         env=client_env, capture_output=True, timeout=1)
-                for line in result.stdout.decode().splitlines():
+                lines = result.stdout.decode().splitlines()
+                if args.extended_clipboard:
+                    destinations = [Path(unquote(urlparse(line).path)).resolve() for line in lines if line]
+                    if len(destinations) != len(selected) or any(
+                            root not in p.parents or p in selected for p in destinations):
+                        return False
+                    by_name = {p.name:p for p in destinations}
+                    if set(by_name) != {p.name for p in selected} or by_name[empty.name].read_bytes() != b"":
+                        return False
+                    if (by_name[folder.name] / "笔记 🐈.md").read_text(encoding="utf-8") != "精确传输":
+                        return False
+                    report["selected_roots_verified"] = len(destinations)
+                for line in lines:
                     parsed = urlparse(line)
                     if parsed.scheme != "file":
                         continue
@@ -246,6 +509,36 @@ def main():
                 return False
         wait_for(file_matches, "file URI materialization and content integrity", timeout=20)
         report["checks"].append("file clipboard materialized distinct temporary file with exact contents")
+        if args.extended_clipboard:
+            # Two actual PNGs, not the first file's pixels standing in for
+            # the whole selection. Verify both original names and file bytes.
+            photos = [root / "照片 甲.png", root / "第二张 #2.png"]
+            photos[0].write_bytes(encoded.getvalue())
+            Image.new("RGB", (8, 10), (50, 70, 100)).save(photos[1])
+            count = logs("server").count("cached local file clipboard")
+            owner = start(["xclip", "-selection", "clipboard", "-target", "text/uri-list",
+                           "-in", "-quiet"], "photo-batch", server_env, stdin=subprocess.PIPE)
+            owner.stdin.write("".join(p.as_uri() + "\r\n" for p in photos).encode())
+            owner.stdin.close()
+            wait_for(lambda: logs("server").count("cached local file clipboard") > count,
+                     "multiple photos recognized as files")
+            before = logs("server").count('switch from "smoke-client" to "smoke-server"')
+            run(["xdotool", "mousemove_relative", "--", "-900", "0"], server_env)
+            wait_for(lambda: logs("server").count('switch from "smoke-client" to "smoke-server"') > before,
+                     "return before multiple images")
+            run(["xdotool", "mousemove_relative", "--", "900", "0"], server_env)
+            def photo_batch():
+                try:
+                    result = subprocess.run(["xclip","-selection","clipboard","-target","text/uri-list","-out"],
+                                            env=client_env,capture_output=True,timeout=1)
+                    files = [Path(unquote(urlparse(line).path)).resolve()
+                             for line in result.stdout.decode().splitlines() if line]
+                    return len(files) == 2 and all(root in f.parents and f not in photos for f in files) and (
+                        {f.name:f.read_bytes() for f in files} == {f.name:f.read_bytes() for f in photos})
+                except (subprocess.TimeoutExpired, OSError, UnicodeError):
+                    return False
+            wait_for(photo_batch, "two image files preserved", timeout=15)
+            report["checks"].append("two distinct PNG files preserved with original Unicode names and bytes")
         # Stress input independently after validating the large-file data path.
         text_owner = start(["xclip", "-selection", "clipboard", "-in", "-quiet"],
                            "restored-text-owner", server_env, stdin=subprocess.PIPE)

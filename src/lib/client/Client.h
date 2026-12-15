@@ -254,6 +254,8 @@ private:
 
     void                sendClipboard(ClipboardID);
     void                clearPendingFileClipboard(ClipboardID id);
+    void                resetClipboardOwnership();
+    bool                hasUnsentLocalCopy(ClipboardID id);
     bool                finishPendingClipboardSend(
                             ClipboardID id, const std::string& data,
                             const std::shared_ptr<const String>* immutable = NULL);

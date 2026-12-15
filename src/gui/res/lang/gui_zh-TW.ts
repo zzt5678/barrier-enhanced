@@ -175,6 +175,8 @@ Visit our website for help and info (symless.com).
 </context>
 <context>
     <name>MainWindow</name>
+    <message><source>Follows keyboard and mouse</source><translation>跟隨鍵盤與滑鼠焦點</translation></message>
+    <message><source>Follows keyboard and mouse · %1 excluded</source><translation>跟隨鍵盤與滑鼠焦點 · %1 台裝置不共享</translation></message>
     <message><source>Share this computer</source><translation>共享本機鍵鼠</translation></message>
     <message><source>Join another computer</source><translation>連接另一台電腦</translation></message>
     <message><source>Transfer and input</source><translation>傳輸與輸入</translation></message>
@@ -183,6 +185,8 @@ Visit our website for help and info (symless.com).
     <message><source>Settings</source><translation>設定</translation></message>
     <message><source>Weave is running.</source><translation>共享服務執行中</translation></message>
     <message><source>Weave is starting.</source><translation>正在啟動共享服務…</translation></message>
+    <message><source>Waiting for local address %1. Sharing will start automatically.</source><translation>正在等候本機位址 %1，網路就緒後會自動啟動共享。</translation></message>
+    <message><source>Server unavailable. Retrying automatically.</source><translation>暫時無法連上伺服器，正在自動重新連線。</translation></message>
     <message><source>Weave is not running.</source><translation>共享服務尚未啟動</translation></message>
     <message><source>Transferring data...</source><translation>正在傳輸資料…</translation></message>
     <message><source>Incompatible peer version. Update Weave on both computers, then press Start.</source><translation>對端版本不相容。請更新兩台電腦上的 Weave，然後開始共享。</translation></message>
@@ -412,7 +416,7 @@ To automatically trust this fingerprint for future connections, click Yes. To re
     <message><source>Configure interactively</source><translation>透過介面設定排列</translation></message>
     <message><source>Use an existing configuration</source><translation>使用現有設定檔</translation></message>
     <message><source>Let another computer drive this screen with the same layout and low-latency defaults.</source><translation>由另一台電腦的鍵鼠控制本機。</translation></message>
-    <message><source>Enable file, folder, and image drag and drop</source><translation>啟用檔案、資料夾和圖片傳輸</translation></message>
+    <message><source>Drag and drop files, folders and images</source><translation>拖放檔案、資料夾和圖片</translation></message>
     <message><source>Prefer lowest-latency server behavior</source><translation>優先使用低延遲輸入模式</translation></message>
     <message><source>Core keyboard and mouse sharing stays optimized by default. These options tune transfer and server-side edge behavior further.</source><translation>鍵鼠共享預設已最佳化，可在此調整傳輸和跨螢幕體驗。</translation></message>
     <message>
@@ -899,6 +903,8 @@ To automatically trust this fingerprint for future connections, click Yes. To re
 </context>
 <context>
     <name>ServerConfigDialogBase</name>
+    <message><source>Only share copies from the active device</source><translation>只共享目前操作裝置複製的內容</translation></message>
+    <message><source>Copy on the device you control, then move to another device to paste. Selecting text on Linux stays local.</source><translation>在目前的裝置複製，移到另一台裝置後貼上。在 Linux 上僅選取文字不會觸發共享。</translation></message>
     <message>
         <location filename="res/ServerConfigDialogBase.ui" line="14"/>
         <source>Server Configuration</source>
@@ -1500,7 +1506,7 @@ Server response:
     <message><source>Local history</source><translation>本機歷史</translation></message>
     <message><source>Recent local activity</source><translation>最近本機操作</translation></message>
     <message><source>No local activity yet. Open history to review clipboard items and local action records.</source><translation>尚無本機操作。開啟歷史可查看剪貼簿內容與本機操作記錄。</translation></message>
-    <message><source>Read-only layout · managed by Server</source><translation>唯讀配置 · 由 Server 管理</translation></message>
+    <message><source>Read-only layout · managed by Server</source><translation>唯讀配置 · 由伺服器端管理</translation></message>
 </context>
 <context>
     <name>KeySequenceWidget</name>
@@ -1545,10 +1551,10 @@ Server response:
 <message><source>The configured layout is invalid</source><translation>裝置配置無效</translation></message>
 <message><source>Waiting for layout coordinates</source><translation>等待配置座標</translation></message>
 <message><source>Configured devices · awaiting runtime state</source><translation>已設定裝置 · 等待執行狀態</translation></message>
-<message><source>Server: %1</source><translation>Server：%1</translation></message>
+<message><source>Server: %1</source><translation>伺服器端：%1</translation></message>
 <message><source>Live device state</source><translation>即時裝置狀態</translation></message>
 <message><source>Historical layout · runtime state unavailable</source><translation>歷史配置 · 目前執行狀態不可用</translation></message>
-<message><source>Awaiting topology from Server</source><translation>等待 Server 同步裝置資訊</translation></message>
+<message><source>Awaiting topology from Server</source><translation>等待伺服器端同步裝置資訊</translation></message>
 </context>
 <context><name>WorkspaceDashboard</name>
 <message><source>Device list · %1</source><translation>裝置清單 · %1</translation></message>
@@ -1597,6 +1603,7 @@ Local history: %1
 <context><name>WorkspaceDashboard</name>
 <message><source>Sharing control</source><translation>共享控制</translation></message>
 <message><source>Keyboard and mouse: sharing enabled</source><translation>鍵鼠共享：已開啟</translation></message>
+<message><source>Keyboard and mouse: waiting for connection</source><translation>鍵鼠共享：等候連線</translation></message>
 <message><source>Keyboard and mouse: sharing paused</source><translation>鍵鼠共享：已暫停</translation></message>
 <message><source>Clipboard: %1</source><translation>剪貼簿：%1</translation></message>
 <message><source>State unknown</source><translation>狀態未知</translation></message>
@@ -1607,9 +1614,100 @@ Local history: %1
 <context><name>RuntimeTopologyAdapter</name>
 <message><source>Paused</source><translation>已暫停</translation></message>
 <message><source>Awaiting runtime state</source><translation>等待執行狀態</translation></message>
-<message><source>Managed by Server</source><translation>由 Server 管理</translation></message>
+<message><source>Managed by Server</source><translation>由伺服器端管理</translation></message>
 <message><source>Managed by server configuration</source><translation>由伺服端設定管理</translation></message>
 <message><source>Enabled in running configuration</source><translation>執行設定已開啟</translation></message>
 <message><source>Disabled in running configuration</source><translation>執行設定已關閉</translation></message>
+</context>
+<context><name>WorkspaceDashboard</name>
+<message><source>Server</source><translation>伺服器端</translation></message>
+<message><source>Client</source><translation>用戶端</translation></message>
+<message><source>This device</source><translation>本機</translation></message>
+<message><source>%1 of %2 online</source><translation>%1 / %2 台在線</translation></message>
+<message><source>%1 configured</source><translation>已設定 %1 台</translation></message>
+<message><source>Layout is controlled by the server configuration.</source><translation>螢幕配置由伺服器端管理</translation></message>
+<message><source>Clipboard and files</source><translation>剪貼簿與檔案</translation></message>
+<message><source>View history</source><translation>查看記錄</translation></message>
+<message><source>Copy on one device, then move to the other to paste.</source><translation>複製文字或檔案後，將滑鼠移到另一台裝置再貼上。</translation></message>
+</context>
+<context><name>WorkflowHubDialog</name>
+<message><source>Copy again</source><translation>再次複製</translation></message>
+<message><source>Copy the selected item to this device’s clipboard</source><translation>將所選內容放回本機剪貼簿</translation></message>
+<message><source>Copied to this clipboard</source><translation>已複製到本機剪貼簿</translation></message>
+<message><source>Saving · %1 entries · %2 written</source><translation>正在儲存 · %1 項 · 已寫入 %2</translation></message>
+<message><source>Saved in the inbox</source><translation>已儲存到收件匣</translation></message>
+<message><source>Save stopped. See local actions for details.</source><translation>儲存已停止，可在本機操作中查看詳情。</translation></message>
+<message><source>Saving to the inbox…</source><translation>正在儲存到收件匣…</translation></message>
+<message><source>Local history is on. Search by preview or filter by type.</source><translation>已開啟本機記錄。可搜尋預覽文字，或按類型篩選。</translation></message>
+<message><source>Local history is off. You can enable it in preferences without changing sharing.</source><translation>本機記錄已關閉。可在偏好設定中單獨開啟，不影響跨裝置共享。</translation></message>
+<message><source>Search history</source><translation>搜尋記錄</translation></message>
+<message><source>Item type</source><translation>內容類型</translation></message>
+<message><source>All types</source><translation>全部類型</translation></message>
+<message><source>Text and links</source><translation>文字與連結</translation></message>
+<message><source>Images</source><translation>圖片</translation></message>
+<message><source>Files and folders</source><translation>檔案與資料夾</translation></message>
+<message><source>Sensitive content</source><translation>敏感內容</translation></message>
+<message><source>Sensitive content is hidden. Copying requires confirmation.</source><translation>敏感內容已隱藏。再次複製前需要確認。</translation></message>
+<message><source>This item is no longer available.</source><translation>此內容已失效，請重新複製。</translation></message>
+<message><source>Preview shortened. Copy again keeps the full text.</source><translation>只顯示部分預覽，再次複製會保留全文。</translation></message>
+<message><source>%1 selected</source><translation>已選 %1 項</translation></message>
+<message><source>And %1 more</source><translation>另有 %1 項</translation></message>
+<message><source>No matches. Try another search or file type.</source><translation>沒有符合的項目，請換個關鍵字或類型。</translation></message>
+</context>
+<context><name>WorkflowStore</name>
+<message><source>Cannot read the saved image.</source><translation>無法讀取已儲存的圖片。</translation></message>
+<message><source>This item is no longer available.</source><translation>此內容已失效，請重新複製。</translation></message>
+<message><source>A source file is unavailable. The clipboard was not changed.</source><translation>部分來源檔案無法讀取，已保留原剪貼簿內容。</translation></message>
+<message><source>Whitespace</source><translation>空白字元</translation></message>
+</context>
+<context><name>ActionBus</name>
+<message><source>Copy again</source><translation>再次複製</translation></message>
+<message><source>This item has expired. Copy the original again.</source><translation>此內容已過期，請重新複製原內容。</translation></message>
+<message><source>The selected folder contains the inbox. Choose a different folder.</source><translation>所選資料夾包含收件匣，請選擇其他資料夾。</translation></message>
+</context>
+<context><name>MainWindow</name>
+<message><source>Couldn't read the clipboard. Retrying automatically. Copy again to retry now.</source><translation>暫時無法讀取剪貼簿，正在重試。也可以重新複製。</translation></message>
+<message><source>Open inbox</source><translation>開啟收件匣</translation></message>
+<message><source>Cannot open this folder.
+%1</source><translation>無法開啟資料夾。
+%1</translation></message>
+<message><source>On for this device</source><translation>本機已開啟</translation></message>
+<message><source>On for this device · %1 excluded</source><translation>本機已開啟 · %1 台裝置不共享</translation></message>
+<message><source>Off for this device</source><translation>本機已關閉</translation></message>
+<message><source>File clipboard · %1</source><translation>檔案剪貼簿 · %1</translation></message>
+<message><source>Incomplete selection · copy the files again</source><translation>檔案選取不完整，請重新複製</translation></message>
+<message><source>Inbox · %1</source><translation>收件匣 · %1</translation></message>
+</context>
+<context><name>SettingsDialog</name>
+<message><source>Keep local clipboard history</source><translation>在本機保留剪貼簿記錄</translation></message>
+<message><source>Suggest actions for copied items</source><translation>為複製的內容建議操作</translation></message>
+<message><source>History entries</source><translation>歷史記錄筆數</translation></message>
+<message><source>Idle timeout (seconds)</source><translation>閒置時間（秒）</translation></message>
+</context>
+<context><name>WorkflowDisplayText</name>
+<message><source>Open Link</source><translation>開啟連結</translation></message>
+<message><source>Open</source><translation>開啟</translation></message>
+<message><source>Reveal in Folder</source><translation>在資料夾顯示</translation></message>
+<message><source>Save to Inbox</source><translation>儲存到收件匣</translation></message>
+<message><source>Capture Screenshot</source><translation>擷取螢幕</translation></message>
+<message><source>remote_clipboard</source><translation>檔案剪貼簿</translation></message>
+<message><source>clipboard_files</source><translation>檔案選取</translation></message>
+<message><source>clipboard_image</source><translation>剪貼簿圖片</translation></message>
+<message><source>clipboard_text</source><translation>剪貼簿文字</translation></message>
+</context>
+<context><name>WorkspaceDashboard</name>
+<message><source>Return control</source><translation>緊急返回伺服器</translation></message>
+<message><source>Use this shortcut on the server keyboard to return the pointer to the server.</source><translation>在伺服器端鍵盤按下此組合鍵，滑鼠會返回伺服器端。</translation></message>
+</context>
+<context><name>WorkflowHubDialog</name>
+<message><source>Record new copies</source><translation>記錄新複製的內容</translation></message>
+<message><source>%1 and %2 more</source><translation>%1 及另外 %2 項</translation></message>
+<message><source>Screenshot</source><translation>截圖</translation></message>
+<message><source>Image</source><translation>圖片</translation></message>
+<message><source>Double-click an item to copy it again. Local history is separate from sharing.</source><translation>按兩下記錄即可再次複製。本機記錄與跨裝置共享可分別設定。</translation></message>
+<message><source>New copies are not recorded. Sharing between devices is unchanged.</source><translation>新複製的內容不會記入歷史，不影響跨裝置共享。</translation></message>
+</context>
+<context><name>WorkflowHubDialog</name>
+<message><source>%1 bytes</source><translation>%1 位元組</translation></message>
 </context>
 </TS>

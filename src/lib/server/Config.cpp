@@ -446,7 +446,7 @@ std::string Config::getCanonicalName(const std::string& name) const
 }
 
 std::string Config::getNeighbor(const std::string& srcName, EDirection srcSide,
-                                float position, float* positionOut) const
+                                float position, float* positionOut, bool* fullEdge) const
 {
 	assert(srcSide >= kFirstDirection && srcSide <= kLastDirection);
 
@@ -464,6 +464,10 @@ std::string Config::getNeighbor(const std::string& srcName, EDirection srcSide,
 	}
 	else {
 		// compute position on neighbor
+		if (fullEdge != nullptr) {
+			const Interval whole(0.0f, 1.0f);
+			*fullEdge = srcEdge->getInterval() == whole && dstEdge->getInterval() == whole;
+		}
 		if (positionOut != NULL) {
 			*positionOut =
 				dstEdge->inverseTransform(srcEdge->transform(position));
@@ -756,6 +760,9 @@ Config::readSectionOptions(ConfigReadContext& s)
 		}
 		else if (name == "clipboardSharing") {
 			addOption("", kOptionClipboardSharing, s.parseBoolean(value));
+		}
+		else if (name == "clipboardFollowFocus") {
+			addOption("", kOptionClipboardFollowFocus, s.parseBoolean(value));
 		}
 		else if (name == "nestedRemoteMode") {
 			addOption("", kOptionNestedRemoteMode, s.parseBoolean(value));
@@ -1388,6 +1395,9 @@ Config::getOptionName(OptionID id)
 	if (id == kOptionScreenPreserveFocus) {
 		return "preserveFocus";
 	}
+	if (id == kOptionClipboardFollowFocus) {
+		return "clipboardFollowFocus";
+	}
 	if (id == kOptionClipboardSharing) {
 		return "clipboardSharing";
 	}
@@ -1417,6 +1427,7 @@ std::string Config::getOptionValue(OptionID id, OptionValue value)
 		id == kOptionWin32KeepForeground ||
 		id == kOptionScreenPreserveFocus ||
 		id == kOptionClipboardSharing ||
+		id == kOptionClipboardFollowFocus ||
 		id == kOptionLocalShortcutMode ||
 		id == kOptionLowLatencyMode ||
 		id == kOptionNestedRemoteMode) {

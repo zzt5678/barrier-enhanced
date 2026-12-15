@@ -329,3 +329,14 @@ TEST(ActionBusTests, copyRecursively_refusesSymbolicLinks)
     EXPECT_FALSE(QFileInfo::exists(QDir(targetDir).filePath(QStringLiteral("linked.txt"))));
 }
 #endif
+
+TEST(ActionBusTests, refusesFolderContainingInboxBeforeStaging)
+{
+    QTemporaryDir d;
+    ASSERT_TRUE(QDir().mkpath(d.filePath("source/inbox")));
+    writeFile(d.filePath("source/原文.txt"),"content");
+    QString error;
+    EXPECT_FALSE(ActionBus::testCopyInboxBatch({d.filePath("source")},d.filePath("source/inbox/folder"),&error));
+    EXPECT_TRUE(error.contains("contains the inbox"));
+    EXPECT_TRUE(QDir(d.filePath("source/inbox")).isEmpty());
+}

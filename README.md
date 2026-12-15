@@ -38,6 +38,42 @@ ownership or display geometry changes.
 This reduces replay of obsolete positions after a transport stall. It cannot
 remove the delay before new input reaches the client.
 
+## Displays with different resolutions
+
+For a full edge, Weave maps the first and last visible pixels to the two
+ends of the destination edge. The intervening positions scale proportionally.
+On macOS, use the desktop dimensions shown by the operating system when
+checking the mapping. A Retina panel may have twice as many hardware pixels
+per axis as the pointer coordinate space.
+
+The primary uses the output under the pointer on macOS and X11 when those
+bounds are available. Returning along the same link at the same projected
+height or width restores the original row or column. Moving along the edge
+on the peer changes the return position. An inward offset helps prevent an
+immediate reverse crossing. Custom edge intervals still refer to the virtual
+desktop. A remote resolution change rescales the current position on both axes.
+
+## Clipboard focus
+
+In the server layout editor, open **Advanced** and enable **Only share
+copies from the active device**. For an external configuration, add the
+following line inside the existing global `section: options` block.
+
+```text
+    clipboardFollowFocus = true
+```
+
+Copy on the device you control, move to the receiving device, then paste.
+Copying there makes its content available on the way back. On macOS and X11,
+background clipboard changes are ignored while another device has control.
+Highlighting text in X11 still allows local middle-click paste without
+replacing an explicit copy on the other computer. Device exclusions and
+the global sharing switch take precedence. Existing configurations retain
+their previous behavior until the focus option is enabled.
+
+The dashboard reports the running sharing policy. Recording local history
+is a separate preference. Pausing history does not disable sharing.
+
 ## Release status
 
 The `codex/weave-modernization` branch is under active hardening. A
@@ -95,6 +131,16 @@ The executables are emitted under `build-release/bin` as `weave`, `weaves`,
 `weavec`, and `weaved` where supported. Windows release evidence must come from
 an MSVC build of the exact same source tree; copying binaries from a different
 commit invalidates the result.
+
+On Linux, the isolated tests use temporary Xvfb displays, fresh certificates
+and a loopback port. They require Xvfb, xdotool, xclip, OpenSSL and Pillow.
+
+```sh
+python3 scripts/test_xvfb_smoke.py --bin-dir build-release/bin --clipboard-focus --cycles 30
+for direction in left right up down; do
+  python3 scripts/test_xvfb_smoke.py --bin-dir build-release/bin --mixed-resolution "$direction"
+done
+```
 
 ## Diagnostics
 

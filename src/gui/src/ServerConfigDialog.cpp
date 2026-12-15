@@ -96,6 +96,10 @@ ServerConfigDialog::ServerConfigDialog(QWidget* parent, ServerConfig& config, co
     m_pCheckBoxEnableDragAndDrop->setChecked(serverConfig().enableDragAndDrop());
 
     m_pCheckBoxEnableClipboard->setChecked(serverConfig().clipboardSharing());
+    m_pCheckBoxClipboardFollowFocus->setChecked(serverConfig().clipboardFollowFocus());
+    m_pCheckBoxClipboardFollowFocus->setEnabled(m_pCheckBoxEnableClipboard->isChecked());
+    connect(m_pCheckBoxEnableClipboard, &QCheckBox::toggled,
+            m_pCheckBoxClipboardFollowFocus, &QWidget::setEnabled);
 
     for (const Hotkey& hotkey : serverConfig().hotkeys()) {
         m_pListHotkeys->addItem(hotkey.text());
@@ -169,6 +173,7 @@ void ServerConfigDialog::accept()
     serverConfig().setIgnoreAutoConfigClient(m_pCheckBoxIgnoreAutoConfigClient->isChecked());
     serverConfig().setEnableDragAndDrop(m_pCheckBoxEnableDragAndDrop->isChecked());
     serverConfig().setClipboardSharing(m_pCheckBoxEnableClipboard->isChecked());
+    serverConfig().setClipboardFollowFocus(m_pCheckBoxClipboardFollowFocus->isChecked());
 
     // now that the dialog has been accepted, copy the new server config to the original one,
     // which is a reference to the one in MainWindow.

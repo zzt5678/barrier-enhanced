@@ -12,6 +12,32 @@
 #include <gtest/gtest.h>
 #include "../../lib/common/common.h"
 
+TEST(WindowLifecyclePolicyTests, missingLocalAddressBecomesReadyWithoutChangingTheBindTarget)
+{
+    using WindowLifecyclePolicy::waitForLocalAddress;
+    QList<QHostAddress> local{QHostAddress(QHostAddress::LocalHost), QHostAddress("192.0.2.3")};
+    EXPECT_TRUE(waitForLocalAddress("100.64.0.12", local));
+    EXPECT_TRUE(waitForLocalAddress("2001:db8::2", local));
+    local.append(QHostAddress("100.64.0.12"));
+    local.append(QHostAddress("2001:db8::2"));
+    EXPECT_FALSE(waitForLocalAddress("100.64.0.12", local));
+    EXPECT_FALSE(waitForLocalAddress("::ffff:100.64.0.12", local));
+    EXPECT_FALSE(waitForLocalAddress("2001:0db8::2", local));
+    local.removeAt(2);
+    EXPECT_TRUE(waitForLocalAddress("100.64.0.12", local));
+}
+
+TEST(WindowLifecyclePolicyTests, preservesCoreResolutionAndWildcardBehavior)
+{
+    using WindowLifecyclePolicy::waitForLocalAddress;
+    const QList<QHostAddress> local{QHostAddress(QHostAddress::LocalHost)};
+    for (const auto* target : {"", "0.0.0.0", "::", "::1", "127.0.0.2", "host.local",
+                               "bad config", "fe80::1%en0", "255.255.255.255", "224.0.0.1"}) {
+        EXPECT_FALSE(waitForLocalAddress(target, local)) << target;
+    }
+    EXPECT_FALSE(waitForLocalAddress("192.0.2.91", {}));
+}
+
 TEST(WindowLifecyclePolicyTests, nativeInputFailureStaysStoppedUntilExplicitStart)
 {
     EXPECT_FALSE(WindowLifecyclePolicy::shouldRestartCore(true, kExitInputUnavailable));

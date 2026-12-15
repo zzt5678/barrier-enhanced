@@ -38,6 +38,7 @@ public:
     ~ClientProxy1_6();
 
     virtual void        setClipboard(ClipboardID id, const IClipboard* clipboard);
+    void                setClipboardDirty(ClipboardID id, bool dirty) override;
     bool                queueFileClipboardMetadata(const IClipboard* clipboard) override;
     virtual bool        recvClipboard();
     bool                recvClipboard(barrier::IStream* stream);
@@ -46,6 +47,7 @@ public:
 
 #ifdef BARRIER_TEST_ENV
     bool                testClipboardDirty(ClipboardID id) const { return m_clipboard[id].m_dirty; }
+    Thread*             testClipboardSendThread() const { return m_clipboardSendThread; }
     void                testSetClipboardSendThread(Thread* thread) { m_clipboardSendThread = thread; }
     barrier::IStream*   testClipboardSendStream() const { return m_clipboardSendStream; }
     bool                testHasClipboardBulkChannel() const
@@ -95,6 +97,7 @@ private:
     std::shared_ptr<barrier::ClipboardSendAttempt> m_clipboardSendAttempt;
     std::uint64_t       m_nextClipboardSendAttempt;
     std::uint64_t       m_latestClipboardSendAttempt[kClipboardEnd];
+    bool                m_cachedForSend[kClipboardEnd]{};
     std::shared_ptr<barrier::BulkChannel> m_clipboardBulkChannel;
     barrier::IStream*   m_clipboardSendStream;
     EventQueueTimer*    m_clipboardSendRetryTimer;

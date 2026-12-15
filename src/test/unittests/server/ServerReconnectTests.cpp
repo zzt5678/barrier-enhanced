@@ -878,6 +878,21 @@ public:
         SInt32 h;
     };
 
+    bool getVisibleAreaAt(SInt32 x, SInt32 y, SInt32& ox, SInt32& oy,
+                          SInt32& width, SInt32& height) const override
+    {
+        for (const auto& area : areas) {
+            if (x >= area.x && x < area.x + area.w && y >= area.y && y < area.y + area.h) {
+                ox = area.x;
+                oy = area.y;
+                width = area.w;
+                height = area.h;
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool adjustPointToVisibleAreaNearAnchor(SInt32 anchorX, SInt32 anchorY,
                                             SInt32& x, SInt32& y) override
     {
@@ -5535,6 +5550,167 @@ TEST(ServerReconnectTests, repeatedEdgeRoundTripsRemainUsable)
     EXPECT_EQ(100u, primary.enterCount);
 }
 
+class ServerProjectionTests : public testing::Test
+{
+protected:
+    Config config;
+    NiceMock<MockEventQueue> events;
+    ClientProxyEvents clientEvents;
+    IScreenEvents screenEvents;
+    ClipboardEvents clipboardEvents;
+    ServerEvents serverEvents;
+    AnchoringPlatformScreen* platform = new AnchoringPlatformScreen;
+    barrier::Screen screen{platform, &events};
+    EnterablePrimaryClient primary{&screen};
+    RecordingClient client{"client"};
+    Server server;
+
+    void SetUp() override {
+        setEventTypeDefaults(events, clientEvents, screenEvents, clipboardEvents, serverEvents);
+        config.addScreen("primary");
+        config.addScreen("client");
+        initializeServer(server, config, primary, events, client);
+        server.m_screen = &screen;
+        server.m_active = &primary;
+        server.m_clients.emplace(primary.getName(), &primary);
+        server.m_clientSet.insert(&primary);
+    }
+
+    void connectRight() {
+        ASSERT_TRUE(config.connect("primary", kRight, 0, 1, "client", 0, 1));
+        ASSERT_TRUE(config.connect("client", kLeft, 0, 1, "primary", 0, 1));
+    }
+};
+
+TEST_F(ServerProjectionTests, entireEdgesStayMonotoneAndIncludeBothCornersInAllDirections)
+{
+    primary.shapeX = -2560;
+    primary.shapeY = -345;
+    client.shapeX = -1080;
+    client.shapeY = 160;
+    for (auto dir : {kLeft, kRight, kTop, kBottom}) {
+        ASSERT_TRUE(config.connect("primary", dir, 0, 1, "client", 0, 1));
+        const bool vertical = dir == kLeft || dir == kRight;
+        for (const auto& sizes : {std::make_pair(720, 2160), {3840, 1080}, {1440, 1440},
+                                  {1366, 2560}, {1920, 3840}, {2560, 720}}) {
+            (vertical ? primary.shapeH : primary.shapeW) = sizes.first;
+            (vertical ? client.shapeH : client.shapeW) = sizes.second;
+            const auto origin = vertical ? client.shapeY : client.shapeX;
+            int previous = origin;
+            for (int i = -1; i <= sizes.first; ++i) {
+                auto x = primary.shapeX + i, y = primary.shapeY + i;
+                ASSERT_EQ(&client, server.getNeighbor(&primary, dir, x, y));
+                const auto pixel = vertical ? y : x;
+                ASSERT_GE(pixel, previous);
+                ASSERT_LT(pixel, origin + sizes.second);
+                if (i <= 0) EXPECT_EQ(origin, pixel);
+                if (i >= sizes.first - 1) EXPECT_EQ(origin + sizes.second - 1, pixel);
+                if (i > 0 && i < sizes.first - 1) {
+                    const double ideal = i * double(sizes.second - 1) / (sizes.first - 1);
+                    ASSERT_NEAR(ideal, pixel - origin, 0.500001);
+                }
+                previous = pixel;
+            }
+        }
+    }
+}
+
+TEST_F(ServerProjectionTests, unchangedRowReturnsExactlyButRemoteMotionIsHonored)
+{
+    connectRight();
+    primary.shapeH = 2160;
+    primary.shapeY = -360;
+    client.shapeH = 720;
+    client.shapeY = -100;
+    for (int row = 0; row < primary.shapeH; ++row) {
+        SInt32 x = primary.shapeW - 1, y = primary.shapeY + row;
+        server.rememberPrimaryReturnAnchor(&client, x, y, kRight);
+        ASSERT_EQ(&client, server.getNeighbor(&primary, kRight, x, y));
+        ASSERT_EQ(&primary, server.getNeighbor(&client, kLeft, x, y));
+        ASSERT_EQ(primary.shapeY + row, y);
+    }
+    SInt32 x = -1, y = client.shapeY + 120;
+    ASSERT_EQ(&primary, server.getNeighbor(&client, kLeft, x, y));
+    EXPECT_EQ(primary.shapeY + 360, y);
+}
+
+TEST_F(ServerProjectionTests, shorterOffsetOutputUsesItsOwnHeightInBothDirections)
+{
+    connectRight();
+    primary.shapeW = 4480;
+    primary.shapeH = 1440;
+    platform->areas.emplace_back(0, 0, 2560, 1440);
+    platform->areas.emplace_back(2560, 200, 1920, 1080);
+    client.shapeH = 2160;
+    ASSERT_TRUE(server.onMouseMovePrimary(4479, 200));
+    ASSERT_EQ(&client, server.m_active);
+    EXPECT_EQ(0, client.enterY);
+    server.onMouseMoveSecondary(-100, 2159);
+    ASSERT_EQ(&primary, server.m_active);
+    EXPECT_EQ(1279, primary.enterY);
+    EXPECT_EQ(4463, primary.enterX);
+}
+
+TEST_F(ServerProjectionTests, partialLinkUsesHalfOpenSegmentsAndNeverSnapsToOldRow)
+{
+    primary.shapeH = 1440;
+    client.shapeH = 1080;
+    ASSERT_TRUE(config.connect("primary", kRight, 0.5f, 1, "client", 0, 0.5f));
+    ASSERT_TRUE(config.connect("client", kLeft, 0, 1, "primary", 0, 1));
+    SInt32 x = 1023, y = 719;
+    EXPECT_EQ(nullptr, server.getNeighbor(&primary, kRight, x, y));
+    y = 720;
+    server.rememberPrimaryReturnAnchor(&client, x, y, kRight);
+    ASSERT_EQ(&client, server.getNeighbor(&primary, kRight, x, y));
+    EXPECT_EQ(0, y);
+    ASSERT_EQ(&primary, server.getNeighbor(&client, kLeft, x, y));
+    EXPECT_EQ(0, y);
+    y = 1800;
+    ASSERT_EQ(&client, server.getNeighbor(&primary, kRight, x, y));
+    EXPECT_EQ(539, y);
+}
+
+TEST_F(ServerProjectionTests, remoteResizeKeepsBothAxesRelativeAcrossOriginAndOrientationChanges)
+{
+    connectRight();
+    client.shapeW = 2560;
+    client.shapeH = 1440;
+    ASSERT_TRUE(server.switchScreen(&client, 1920, 360, false, kRight));
+    client.shapeX = -1080;
+    client.shapeY = 15;
+    client.shapeW = 1080;
+    client.shapeH = 1920;
+    server.handleShapeChanged(Event(), &client);
+    EXPECT_EQ(&client, server.m_active);
+    EXPECT_EQ(-270, client.mouseMoveX);
+    EXPECT_EQ(495, client.mouseMoveY);
+    server.handleShapeChanged(Event(), &client);
+    EXPECT_EQ(-270, server.m_x);
+    EXPECT_EQ(495, server.m_y);
+}
+
+TEST_F(ServerProjectionTests, localDisplayResizeDoesNotSimulateCrossing)
+{
+    connectRight();
+    primary.shapeW = 101;
+    server.handleShapeChanged(Event(), &primary);
+    EXPECT_EQ(&primary, server.m_active);
+    EXPECT_EQ(0u, client.enterCount);
+    EXPECT_EQ(100, server.m_x);
+    EXPECT_EQ(100, server.m_y);
+}
+
+TEST_F(ServerProjectionTests, disconnectedCycleCannotBlockLocalInput)
+{
+    config.addScreen("away");
+    config.addScreen("offline");
+    ASSERT_TRUE(config.connect("primary", kRight, 0, 1, "offline", 0, 1));
+    ASSERT_TRUE(config.connect("offline", kRight, 0, 1, "away", 0, 1));
+    ASSERT_TRUE(config.connect("away", kRight, 0, 1, "offline", 0, 1));
+    SInt32 x = 1023, y = 300;
+    EXPECT_EQ(nullptr, server.getNeighbor(&primary, kRight, x, y));
+}
+
 TEST(ServerReconnectTests, primaryReturnOvershootStaysAtOriginalExitEdge)
 {
     Config config;
@@ -9174,6 +9350,34 @@ TEST_F(DeviceClipboardPolicyTests, ExcludedDeviceCannotTakeOwnershipOrPublishLat
     auto data=makeTextClipboard("excluded fixture");
     EXPECT_FALSE(server.onClipboardChanged(&book,kClipboardClipboard,10,&data));
     EXPECT_EQ("private fixture",server.m_clipboards[kClipboardClipboard].m_clipboard.get(IClipboard::kText));
+}
+
+TEST_F(DeviceClipboardPolicyTests, focusAcceptsOnlyTheAnnouncedCopyAcrossHandoff)
+{
+    server.m_clipboardFollowFocus = true;
+    server.m_active = &primary;
+    auto& clipboard = server.m_clipboards[kClipboardClipboard];
+    IScreen::ClipboardInfo info{kClipboardClipboard, 7};
+    const auto grab = [&](BaseClientProxy* client) {
+        server.handleClipboardGrabbed(Event(Event::kUnknown, nullptr, &info, Event::kDontFreeData), client);
+    };
+    grab(&ubuntu);
+    EXPECT_EQ(primary.getName(), clipboard.m_clipboardOwner);
+    server.m_active = &ubuntu;
+    grab(&ubuntu);
+    EXPECT_EQ(ubuntu.getName(), clipboard.m_clipboardOwner);
+    ASSERT_TRUE(clipboard.m_pendingClipboardFetch);
+    server.m_active = &primary;
+    server.replayClipboardsToActive();
+    auto text = makeTextClipboard("explicit copy");
+    ASSERT_TRUE(server.onClipboardChanged(&ubuntu, kClipboardClipboard, 7, &text));
+    auto late = makeTextClipboard("late background write");
+    EXPECT_FALSE(server.onClipboardChanged(&ubuntu, kClipboardClipboard, 7, &late));
+    EXPECT_FALSE(server.onClipboardChanged(&ubuntu, kClipboardSelection, 7, &late));
+    info.m_sequenceNumber = 6;
+    grab(&primary);
+    EXPECT_EQ(ubuntu.getName(), clipboard.m_clipboardOwner);
+    EXPECT_EQ("explicit copy", clipboard.m_clipboard.get(IClipboard::kText));
 }
 
 TEST_F(DeviceClipboardPolicyTests, FileReplayToExcludedDeviceDoesNotStartTransfer)

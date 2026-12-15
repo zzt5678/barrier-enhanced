@@ -159,6 +159,8 @@ public:
 	                            double& dx,
 	                            double& dy);
 #endif
+    bool                getVisibleAreaAt(SInt32, SInt32, SInt32&, SInt32&,
+                            SInt32&, SInt32&) const override;
 	virtual bool        adjustPointToVisibleAreaNearAnchor(
 	                            SInt32 anchorX, SInt32 anchorY,
 	                            SInt32& x, SInt32& y) override;
@@ -295,6 +297,7 @@ private:
 
     // true if mouse has entered the screen
     bool                m_isOnScreen;
+    bool                m_clipboardFollowFocus = false;
 
     // screen shape stuff
     SInt32                m_x, m_y;

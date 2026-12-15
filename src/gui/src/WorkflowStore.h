@@ -35,6 +35,8 @@ public:
     QString runtimeModeText() const;
     QStringList capabilities() const;
     QString inboxDir() const { return m_inboxDir; }
+    bool historyEnabled() const;
+    void setHistoryEnabled(bool enabled);
     QString payloadPath(const QString& contextId) const;
     QString previewPath(const QString& contextId) const;
     QVariantMap getContextSummary(const QString& contextId) const;
@@ -70,6 +72,7 @@ public:
 #endif
 
 signals:
+    void historyEnabledChanged(bool enabled);
     void imageContextFinished(const QString& requestId, bool success);
     void historyChanged();
     void suggestionsChanged();
@@ -82,7 +85,10 @@ private slots:
     void evaluateRuntimeMode();
 
 private:
-    ContextItem buildTextContext(const QString& text);
+    friend class ActionBus;
+    bool copyToClipboard(const QString& contextId, QString* error);
+    ContextItem buildTextContext(const QString& text, const QByteArray& bytes,
+                                 const QString& digest);
     ContextItem buildImageContext(const QImage& image);
     ContextItem buildUrlsContext(const QList<QUrl>& urls);
     ContextItem buildPathContext(const QStringList& paths);
@@ -101,9 +107,8 @@ private:
     QString newContextId() const;
     QString currentSourceDevice() const;
     QString storageFilePath(const QString& subDir, const QString& id, const QString& suffix) const;
-    QString writeTextPayload(const QString& id, const QString& text, const QString& suffix);
     QString writeBinaryPayload(const QString& id, const QByteArray& data, const QString& suffix);
-    QString writeJsonPayload(const QString& id, const QStringList& paths);
+    QString writeJsonPayload(ContextItem& item, const QStringList& paths);
     QString writePreviewImage(const QString& id, const QImage& image);
     QString summarizeText(const QString& text) const;
     QString summarizePaths(const QStringList& paths, bool hasFolders) const;
@@ -112,7 +117,7 @@ private:
     qint64 totalPreviewBytes() const;
     SensitivityLevel detectSensitivity(const QString& text) const;
     bool looksLikeUrl(const QString& text) const;
-    bool looksLikeExistingPath(const QString& text) const;
+    bool isCurrentDuplicate(const QString& signature) const;
     bool storeSensitivePayload(const QString& contextId,
                                const QByteArray& payload,
                                const QDateTime& expiresAt);
@@ -132,7 +137,7 @@ private:
     QList<SuggestionCard> m_suggestions;
     QList<TransferReceipt> m_receipts;
     QString m_peerDeviceHint;
-    QString m_lastSignature;
+    mutable QString m_lastSignature;
     int m_interactiveSessionDepth;
     WorkflowRuntimeMode m_runtimeMode;
     QDateTime m_lastActivity;

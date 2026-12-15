@@ -205,6 +205,8 @@ Barrier GUI 基于 Volker Lanz 制作的 QSynergy.
 </context>
 <context>
     <name>MainWindow</name>
+    <message><source>Follows keyboard and mouse</source><translation>跟随键鼠焦点</translation></message>
+    <message><source>Follows keyboard and mouse · %1 excluded</source><translation>跟随键鼠焦点 · %1 台设备不共享</translation></message>
     <message><source>Share this computer</source><translation>共享本机键鼠</translation></message>
     <message><source>Join another computer</source><translation>连接另一台电脑</translation></message>
     <message><source>Transfer and input</source><translation>传输与输入</translation></message>
@@ -213,6 +215,8 @@ Barrier GUI 基于 Volker Lanz 制作的 QSynergy.
     <message><source>Settings</source><translation>设置</translation></message>
     <message><source>Weave is running.</source><translation>共享服务运行中</translation></message>
     <message><source>Weave is starting.</source><translation>正在启动共享服务…</translation></message>
+    <message><source>Waiting for local address %1. Sharing will start automatically.</source><translation>正在等待本机地址 %1，网络就绪后会自动启动共享。</translation></message>
+    <message><source>Server unavailable. Retrying automatically.</source><translation>暂时连不上服务器，正在自动重连。</translation></message>
     <message><source>Weave is not running.</source><translation>共享服务未启动</translation></message>
     <message><source>Transferring data...</source><translation>正在传输数据…</translation></message>
     <message><source>Incompatible peer version. Update Weave on both computers, then press Start.</source><translation>对端版本不兼容。请更新两台电脑上的 Weave，然后开始共享。</translation></message>
@@ -426,7 +430,7 @@ To automatically trust this fingerprint for future connections, click Yes. To re
     <message><source>Configure interactively</source><translation>通过界面配置布局</translation></message>
     <message><source>Use an existing configuration</source><translation>使用现有配置文件</translation></message>
     <message><source>Let another computer drive this screen with the same layout and low-latency defaults.</source><translation>由另一台电脑的键鼠控制本机。</translation></message>
-    <message><source>Enable file, folder, and image drag and drop</source><translation>启用文件、文件夹和图片传输</translation></message>
+    <message><source>Drag and drop files, folders and images</source><translation>拖放文件、文件夹和图片</translation></message>
     <message><source>Prefer lowest-latency server behavior</source><translation>优先使用低延迟输入模式</translation></message>
     <message><source>Core keyboard and mouse sharing stays optimized by default. These options tune transfer and server-side edge behavior further.</source><translation>键鼠共享默认已优化，可在此调整传输和跨屏体验。</translation></message>
     <message>
@@ -838,6 +842,8 @@ To automatically trust this fingerprint for future connections, click Yes. To re
 </context>
 <context>
     <name>ServerConfigDialogBase</name>
+    <message><source>Only share copies from the active device</source><translation>只共享当前操作设备复制的内容</translation></message>
+    <message><source>Copy on the device you control, then move to another device to paste. Selecting text on Linux stays local.</source><translation>在当前设备复制，移到另一台设备后粘贴。Linux 上仅选中文字不会触发共享。</translation></message>
     <message>
         <location filename="../../src/ServerConfigDialogBase.ui" line="14"/>
         <source>Server Configuration</source>
@@ -1357,7 +1363,7 @@ p, li { white-space: pre-wrap; }
     <message><source>Pause sharing</source><translation>暂停共享</translation></message>
     <message><source>Start sharing</source><translation>开始共享</translation></message>
     <message><source>Recent transfers</source><translation>最近传输</translation></message>
-    <message><source>Open inbox</source><translation>打开接收文件夹</translation></message>
+    <message><source>Open inbox</source><translation>打开收件箱</translation></message>
     <message><source>Application preferences</source><translation>应用偏好设置</translation></message>
     <message><source>No transfers yet. Received files and transfer activity will appear here.</source><translation>暂无传输记录，接收的文件和传输活动会显示在这里。</translation></message>
     <message><source>This computer</source><translation>本机</translation></message>
@@ -1368,7 +1374,7 @@ p, li { white-space: pre-wrap; }
     <name>WorkflowHubDialog</name>
     <message><source>Execute Suggestion</source><translation>执行建议</translation></message>
     <message><source>Open</source><translation>打开</translation></message>
-    <message><source>Save to Inbox</source><translation>保存到接收文件夹</translation></message>
+    <message><source>Save to Inbox</source><translation>保存到收件箱</translation></message>
     <message><source>Reveal</source><translation>在文件夹中显示</translation></message>
     <message><source>Weave Workflow Hub</source><translation>Weave 传输与历史</translation></message>
     <message><source>No preview</source><translation>暂无预览</translation></message>
@@ -1382,7 +1388,7 @@ p, li { white-space: pre-wrap; }
     <message><source>Inspector</source><translation>内容详情</translation></message>
     <message><source>Preview payloads, inspect transfer metadata, and execute the next step from one place.</source><translation>预览内容、查看传输详情并选择后续操作。</translation></message>
     <message><source>Capture Screenshot</source><translation>截图</translation></message>
-    <message><source>Open Inbox</source><translation>打开接收文件夹</translation></message>
+    <message><source>Open Inbox</source><translation>打开收件箱</translation></message>
     <message><source>Cancel Save</source><translation>取消保存</translation></message>
     <message><source>Cancel the active inbox save; completed files are kept.</source><translation>取消当前保存，保留已完成的文件。</translation></message>
     <message><source>Close</source><translation>关闭</translation></message>
@@ -1630,7 +1636,7 @@ Weave 不会自动安装。是否打开 Apple 官方安装页面？</translation
     <message><source>Local history</source><translation>本地历史</translation></message>
     <message><source>Recent local activity</source><translation>最近本地操作</translation></message>
     <message><source>No local activity yet. Open history to review clipboard items and local action records.</source><translation>暂无本地操作。打开历史可查看剪贴板内容与本地操作记录。</translation></message>
-    <message><source>Read-only layout · managed by Server</source><translation>只读布局 · 由 Server 管理</translation></message>
+    <message><source>Read-only layout · managed by Server</source><translation>只读布局 · 由服务端管理</translation></message>
 </context>
 <context>
     <name>KeySequenceWidget</name>
@@ -1663,7 +1669,7 @@ Weave 不会自动安装。是否打开 Apple 官方安装页面？</translation
 <message><source>Open local history</source><translation>打开本地历史</translation></message>
 <message><source>Save latest item to inbox</source><translation>将最新项目保存到接收文件夹</translation></message>
 <message><source>Capture screenshot into local history</source><translation>截屏并保存到本地历史</translation></message>
-<message><source>Open inbox folder</source><translation>打开接收文件夹</translation></message>
+<message><source>Open inbox folder</source><translation>打开收件箱</translation></message>
 </context>
 <context><name>WorkspaceDashboard</name>
 <message><source>Double-click a record or press Enter to open local history.</source><translation>双击记录或按 Enter 打开本地历史。</translation></message>
@@ -1675,10 +1681,10 @@ Weave 不会自动安装。是否打开 Apple 官方安装页面？</translation
 <message><source>The configured layout is invalid</source><translation>设备布局配置无效</translation></message>
 <message><source>Waiting for layout coordinates</source><translation>等待布局坐标</translation></message>
 <message><source>Configured devices · awaiting runtime state</source><translation>已配置设备 · 等待运行状态</translation></message>
-<message><source>Server: %1</source><translation>Server：%1</translation></message>
+<message><source>Server: %1</source><translation>服务端：%1</translation></message>
 <message><source>Live device state</source><translation>实时设备状态</translation></message>
 <message><source>Historical layout · runtime state unavailable</source><translation>历史布局 · 当前运行状态不可用</translation></message>
-<message><source>Awaiting topology from Server</source><translation>等待 Server 同步设备信息</translation></message>
+<message><source>Awaiting topology from Server</source><translation>等待服务端同步设备信息</translation></message>
 </context>
 <context><name>WorkspaceDashboard</name>
 <message><source>Device list · %1</source><translation>设备列表 · %1</translation></message>
@@ -1727,6 +1733,7 @@ Local history: %1
 <context><name>WorkspaceDashboard</name>
 <message><source>Sharing control</source><translation>共享控制</translation></message>
 <message><source>Keyboard and mouse: sharing enabled</source><translation>键鼠共享：已开启</translation></message>
+<message><source>Keyboard and mouse: waiting for connection</source><translation>键鼠共享：等待连接</translation></message>
 <message><source>Keyboard and mouse: sharing paused</source><translation>键鼠共享：已暂停</translation></message>
 <message><source>Clipboard: %1</source><translation>剪贴板：%1</translation></message>
 <message><source>State unknown</source><translation>状态未知</translation></message>
@@ -1737,9 +1744,100 @@ Local history: %1
 <context><name>RuntimeTopologyAdapter</name>
 <message><source>Paused</source><translation>已暂停</translation></message>
 <message><source>Awaiting runtime state</source><translation>等待运行状态</translation></message>
-<message><source>Managed by Server</source><translation>由 Server 管理</translation></message>
+<message><source>Managed by Server</source><translation>由服务端管理</translation></message>
 <message><source>Managed by server configuration</source><translation>由服务端配置管理</translation></message>
 <message><source>Enabled in running configuration</source><translation>运行配置已开启</translation></message>
 <message><source>Disabled in running configuration</source><translation>运行配置已关闭</translation></message>
+</context>
+<context><name>WorkspaceDashboard</name>
+<message><source>Server</source><translation>服务端</translation></message>
+<message><source>Client</source><translation>客户端</translation></message>
+<message><source>This device</source><translation>本机</translation></message>
+<message><source>%1 of %2 online</source><translation>%1 / %2 台在线</translation></message>
+<message><source>%1 configured</source><translation>已配置 %1 台</translation></message>
+<message><source>Layout is controlled by the server configuration.</source><translation>屏幕布局由服务端配置管理</translation></message>
+<message><source>Clipboard and files</source><translation>剪贴板与文件</translation></message>
+<message><source>View history</source><translation>查看历史</translation></message>
+<message><source>Copy on one device, then move to the other to paste.</source><translation>复制文字或文件后，将鼠标移到另一台设备再粘贴。</translation></message>
+</context>
+<context><name>WorkflowHubDialog</name>
+<message><source>Copy again</source><translation>再次复制</translation></message>
+<message><source>Copy the selected item to this device’s clipboard</source><translation>把选中内容放回本机剪贴板</translation></message>
+<message><source>Copied to this clipboard</source><translation>已复制到本机剪贴板</translation></message>
+<message><source>Saving · %1 entries · %2 written</source><translation>正在保存 · %1 项 · 已写入 %2</translation></message>
+<message><source>Saved in the inbox</source><translation>已保存到收件箱</translation></message>
+<message><source>Save stopped. See local actions for details.</source><translation>保存已停止，可在本地操作中查看详情。</translation></message>
+<message><source>Saving to the inbox…</source><translation>正在保存到收件箱…</translation></message>
+<message><source>Local history is on. Search by preview or filter by type.</source><translation>已开启本地历史。可搜索预览文字，或按类型筛选。</translation></message>
+<message><source>Local history is off. You can enable it in preferences without changing sharing.</source><translation>本地历史已关闭。可在偏好设置中单独开启，不影响跨设备共享。</translation></message>
+<message><source>Search history</source><translation>搜索历史</translation></message>
+<message><source>Item type</source><translation>内容类型</translation></message>
+<message><source>All types</source><translation>全部类型</translation></message>
+<message><source>Text and links</source><translation>文字与链接</translation></message>
+<message><source>Images</source><translation>图片</translation></message>
+<message><source>Files and folders</source><translation>文件与文件夹</translation></message>
+<message><source>Sensitive content</source><translation>敏感内容</translation></message>
+<message><source>Sensitive content is hidden. Copying requires confirmation.</source><translation>敏感内容已隐藏。再次复制前需要确认。</translation></message>
+<message><source>This item is no longer available.</source><translation>此内容已失效，请重新复制。</translation></message>
+<message><source>Preview shortened. Copy again keeps the full text.</source><translation>仅显示部分预览，再次复制会保留全文。</translation></message>
+<message><source>%1 selected</source><translation>已选 %1 项</translation></message>
+<message><source>And %1 more</source><translation>另有 %1 项</translation></message>
+<message><source>No matches. Try another search or file type.</source><translation>没有匹配项，换个关键词或类型试试。</translation></message>
+</context>
+<context><name>WorkflowStore</name>
+<message><source>Cannot read the saved image.</source><translation>无法读取保存的图片。</translation></message>
+<message><source>This item is no longer available.</source><translation>此内容已失效，请重新复制。</translation></message>
+<message><source>A source file is unavailable. The clipboard was not changed.</source><translation>部分源文件找不到或无法读取，原剪贴板内容已保留。</translation></message>
+<message><source>Whitespace</source><translation>空白字符</translation></message>
+</context>
+<context><name>ActionBus</name>
+<message><source>Copy again</source><translation>再次复制</translation></message>
+<message><source>This item has expired. Copy the original again.</source><translation>此内容已过期，请重新复制原内容。</translation></message>
+<message><source>The selected folder contains the inbox. Choose a different folder.</source><translation>选中的文件夹包含收件箱，请选择其他文件夹。</translation></message>
+</context>
+<context><name>MainWindow</name>
+<message><source>Couldn't read the clipboard. Retrying automatically. Copy again to retry now.</source><translation>暂时无法读取剪贴板，正在重试。也可以重新复制。</translation></message>
+<message><source>Open inbox</source><translation>打开收件箱</translation></message>
+<message><source>Cannot open this folder.
+%1</source><translation>无法打开文件夹。
+%1</translation></message>
+<message><source>On for this device</source><translation>本机已开启</translation></message>
+<message><source>On for this device · %1 excluded</source><translation>本机已开启 · %1 台设备不共享</translation></message>
+<message><source>Off for this device</source><translation>本机已关闭</translation></message>
+<message><source>File clipboard · %1</source><translation>文件剪贴板 · %1</translation></message>
+<message><source>Incomplete selection · copy the files again</source><translation>文件选择不完整，请重新复制</translation></message>
+<message><source>Inbox · %1</source><translation>收件箱 · %1</translation></message>
+</context>
+<context><name>SettingsDialog</name>
+<message><source>Keep local clipboard history</source><translation>在本机保留剪贴板历史</translation></message>
+<message><source>Suggest actions for copied items</source><translation>为复制的内容推荐操作</translation></message>
+<message><source>History entries</source><translation>历史记录条数</translation></message>
+<message><source>Idle timeout (seconds)</source><translation>空闲时长（秒）</translation></message>
+</context>
+<context><name>WorkflowDisplayText</name>
+<message><source>Open Link</source><translation>打开链接</translation></message>
+<message><source>Open</source><translation>打开</translation></message>
+<message><source>Reveal in Folder</source><translation>在文件夹中显示</translation></message>
+<message><source>Save to Inbox</source><translation>保存到收件箱</translation></message>
+<message><source>Capture Screenshot</source><translation>截图</translation></message>
+<message><source>remote_clipboard</source><translation>文件剪贴板</translation></message>
+<message><source>clipboard_files</source><translation>文件选择</translation></message>
+<message><source>clipboard_image</source><translation>剪贴板图片</translation></message>
+<message><source>clipboard_text</source><translation>剪贴板文字</translation></message>
+</context>
+<context><name>WorkspaceDashboard</name>
+<message><source>Return control</source><translation>紧急返回服务端</translation></message>
+<message><source>Use this shortcut on the server keyboard to return the pointer to the server.</source><translation>在服务端键盘上按下此组合键，鼠标会返回服务端。</translation></message>
+</context>
+<context><name>WorkflowHubDialog</name>
+<message><source>Record new copies</source><translation>记录新复制的内容</translation></message>
+<message><source>%1 and %2 more</source><translation>%1 及另外 %2 项</translation></message>
+<message><source>Screenshot</source><translation>截图</translation></message>
+<message><source>Image</source><translation>图片</translation></message>
+<message><source>Double-click an item to copy it again. Local history is separate from sharing.</source><translation>双击一条记录即可再次复制。本地历史与跨设备共享单独设置。</translation></message>
+<message><source>New copies are not recorded. Sharing between devices is unchanged.</source><translation>新复制的内容不会记入历史，不影响跨设备共享。</translation></message>
+</context>
+<context><name>WorkflowHubDialog</name>
+<message><source>%1 bytes</source><translation>%1 字节</translation></message>
 </context>
 </TS>

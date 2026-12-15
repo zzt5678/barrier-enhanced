@@ -385,3 +385,98 @@ TEST(WorkflowStoreTests, sensitivePayloadEvictionUpdatesAvailability)
     EXPECT_FALSE(oldest->payloadAvailable);
     EXPECT_TRUE(fixture.store.fetchContextPayload(oldestId).isEmpty());
 }
+
+TEST(WorkflowStoreTests, keepsExactTextAndComparesTheWholePayload)
+{
+    WorkflowStoreFixture f;
+    const QString code = QString::fromUtf8("  \"中文 👩‍💻\" \n\tprint('A')\r\n  ");
+    const auto id = f.store.testAddTextContext(code);
+    ASSERT_FALSE(id.isEmpty());
+    EXPECT_EQ(code.toUtf8(), f.store.fetchContextPayload(id));
+    const auto quoted = f.store.testAddTextContext("\"literal quotes\"");
+    EXPECT_EQ(QByteArray("\"literal quotes\""), f.store.fetchContextPayload(quoted));
+    const QString prefix(2048, 'a');
+    const auto first = f.store.testAddTextContext(prefix + " X");
+    const auto second = f.store.testAddTextContext(prefix + " Y");
+    EXPECT_FALSE(first.isEmpty());
+    EXPECT_FALSE(second.isEmpty());
+    EXPECT_NE(first,second);
+    EXPECT_TRUE(f.store.testAddTextContext(prefix + " Y").isEmpty());
+    EXPECT_FALSE(f.store.testLastSignature().contains(prefix.left(30)));
+}
+
+TEST(WorkflowStoreTests, plainTextDoesNotReadLocalPathsOrLoseFormatting)
+{
+    WorkflowStoreFixture f;
+    QTemporaryDir dir;
+    for(const QString& value: {dir.path(), "\"" + dir.path() + "\"", QString("   \n\t")}) {
+        auto id=f.store.testAddTextContext(value);
+        ASSERT_FALSE(id.isEmpty());
+        EXPECT_EQ(ContextKind::Text,f.store.contextById(id)->kind);
+        EXPECT_EQ(value.toUtf8(),f.store.fetchContextPayload(id));
+    }
+}
+
+TEST(WorkflowStoreTests, missingOrMixedFileReferencesNeverBecomePartialHistory)
+{
+    WorkflowStoreFixture f;
+    QTemporaryDir dir;
+    QMimeData files;
+    files.setUrls({QUrl::fromLocalFile(dir.path()),QUrl::fromLocalFile(dir.filePath("gone"))});
+    f.store.testConsumeClipboardMime(&files);
+    EXPECT_TRUE(f.store.history().isEmpty());
+    files.setUrls({QUrl::fromLocalFile(dir.path()),QUrl("https://example.invalid/")});
+    f.store.testConsumeClipboardMime(&files);
+    EXPECT_TRUE(f.store.history().isEmpty());
+    files.setUrls({QUrl("https://example.invalid/a"),QUrl("https://example.invalid/b")});
+    f.store.testConsumeClipboardMime(&files);
+    ASSERT_EQ(1,f.store.history().size());
+    EXPECT_EQ(QByteArray("https://example.invalid/a\nhttps://example.invalid/b"),
+              f.store.fetchContextPayload(f.store.history().front().id));
+}
+
+TEST(WorkflowStoreTests, unavailablePayloadCanBeRecapturedAndIsPrivate)
+{
+    WorkflowStoreFixture f;
+    QString text="Test private clipboard in a temporary directory";
+    auto first=f.store.testAddTextContext(text);
+    auto path=f.store.payloadPath(first);
+    ASSERT_TRUE(QFileInfo::exists(path));
+#ifndef Q_OS_WIN
+    EXPECT_FALSE(QFileInfo(path).permissions() & (QFileDevice::ReadGroup|QFileDevice::ReadOther));
+#endif
+    ASSERT_TRUE(QFile::remove(path));
+    auto again=f.store.testAddTextContext(text);
+    ASSERT_FALSE(again.isEmpty());
+    EXPECT_EQ(text.toUtf8(),f.store.fetchContextPayload(again));
+}
+
+TEST(WorkflowStoreTests, equalLengthReplacementCannotBeRestoredFromHistory)
+{
+    WorkflowStoreFixture f;
+    const auto replaceFirstByte = [&](const QString& id) {
+        QFile file(f.store.payloadPath(id));
+        ASSERT_TRUE(file.open(QIODevice::ReadWrite));
+        const auto size = file.size();
+        ASSERT_GT(size, 0);
+        ASSERT_EQ(1, file.write("!", 1));
+        ASSERT_EQ(size, file.size());
+        file.close();
+        EXPECT_TRUE(f.store.fetchContextPayload(id).isEmpty());
+    };
+    const auto text = QStringLiteral("original");
+    replaceFirstByte(f.store.testAddTextContext(text));
+    const auto fresh = f.store.testAddTextContext(text);
+    EXPECT_EQ(text.toUtf8(), f.store.fetchContextPayload(fresh));
+    QTemporaryDir files;
+    QMimeData urls;
+    urls.setUrls({QUrl::fromLocalFile(files.path())});
+    f.store.testConsumeClipboardMime(&urls);
+    ASSERT_EQ(ContextKind::Folder, f.store.history().front().kind);
+    replaceFirstByte(f.store.history().front().id);
+    QImage image(16, 16, QImage::Format_ARGB32);
+    image.fill(Qt::blue);
+    QString id;
+    ASSERT_TRUE(f.store.addCapturedImageContext(image, &id));
+    replaceFirstByte(id);
+}

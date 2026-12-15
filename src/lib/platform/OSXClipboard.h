@@ -25,7 +25,6 @@
 #include <vector>
 #include <memory>
 #include <functional>
-#include <array>
 
 class IOSXClipboardConverter;
 
@@ -76,8 +75,11 @@ private:
     ConverterList        m_converters;
     PasteboardRef        m_pboard;
     bool                m_writeFailed = false;
+    mutable bool        m_textReadFailed = false;
     mutable ReadTimings m_readTimings;
-    std::array<bool, kNumFormats> m_writtenFormats{};
+    // Non-owning references to the static CFSTR constants used by the converters.
+    struct Flavor { PasteboardItemID item; CFStringRef type; };
+    std::vector<Flavor> m_writtenFlavors;
 };
 
 //! Clipboard format converter interface

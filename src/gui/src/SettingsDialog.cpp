@@ -291,13 +291,13 @@ void SettingsDialog::changeEvent(QEvent* event)
 
 void SettingsDialog::retranslateDynamicUi()
 {
-    m_pCheckBoxWorkflowEnabled->setText(tr("Enable lightweight workflow handoff"));
-    m_pCheckBoxWorkflowSuggestions->setText(tr("Enable suggestion cards"));
+    m_pCheckBoxWorkflowEnabled->setText(tr("Keep local clipboard history"));
+    m_pCheckBoxWorkflowSuggestions->setText(tr("Suggest actions for copied items"));
     m_pCheckBoxShowTrayNotifications->setText(tr("Show desktop notifications"));
     m_pCheckBoxShowTrayNotifications->setToolTip(
         tr("Show non-critical tray popups for connection, transfer receipts, and workflow events. Disabled by default."));
-    m_pLabelWorkflowHistoryLimit->setText(tr("Workflow history limit:"));
-    m_pLabelWorkflowDormantSeconds->setText(tr("Dormant after seconds:"));
+    m_pLabelWorkflowHistoryLimit->setText(tr("History entries"));
+    m_pLabelWorkflowDormantSeconds->setText(tr("Idle timeout (seconds)"));
     m_pPlatformGroup->setTitle(tr("Platform Readiness"));
     updatePlatformReadiness();
 }

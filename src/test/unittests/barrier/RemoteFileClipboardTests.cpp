@@ -1021,3 +1021,23 @@ TEST(RemoteFileClipboardTests, prepareForAutomaticClipboardSharing_allowsPlainTe
     EXPECT_EQ("plain text", clipboard.get(IClipboard::kText));
     clipboard.close();
 }
+
+TEST(RemoteFileClipboardTests, multiImageSelectionWithOnePreviewPreservesAllFileReferences)
+{
+    Clipboard clipboard;
+    ASSERT_TRUE(clipboard.open(0));
+    clipboard.empty();
+    clipboard.add(IClipboard::kPNG, "preview-of-first-only");
+    RemoteFileClipboard::Data payload;
+    payload.mode = RemoteFileClipboard::Mode::SourcePaths;
+    payload.paths = {barrier::fs::u8path(u8"/tmp/设计 #1.png"),barrier::fs::u8path("/tmp/second.png")};
+    const auto original = RemoteFileClipboard::serialize(payload);
+    clipboard.add(IClipboard::kFileList, original);
+    clipboard.close();
+    EXPECT_EQ(RemoteFileClipboard::AutomaticSharingStatus::ContainsFileList,
+              RemoteFileClipboard::prepareForAutomaticClipboardSharing(clipboard));
+    ASSERT_TRUE(clipboard.open(0));
+    EXPECT_TRUE(clipboard.has(IClipboard::kFileList));
+    EXPECT_EQ(original,clipboard.get(IClipboard::kFileList));
+    clipboard.close();
+}

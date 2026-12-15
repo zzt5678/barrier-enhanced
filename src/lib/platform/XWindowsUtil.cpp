@@ -1338,8 +1338,8 @@ XWindowsUtil::getWindowProperty(Display* display, Window window,
 {
     assert(display != NULL);
 
-    Atom actualType;
-    int actualDatumSize;
+    Atom actualType = None;
+    int actualDatumSize = 0;
 
     // ignore errors.  XGetWindowProperty() will report failure.
     XWindowsUtil::ErrorLock lock(display);
@@ -1378,7 +1378,9 @@ XWindowsUtil::getWindowProperty(Display* display, Window window,
             break;
 
         case 32:
-            numBytes = 4 * numItems;
+            // Xlib returns native long slots even when the X11 property
+            // has 32-bit elements. The offset still counts protocol words.
+            numBytes = sizeof(long) * numItems;
             offset  += numItems;
             break;
         }
@@ -1424,13 +1426,16 @@ XWindowsUtil::setWindowProperty(Display* display, Window window,
                 Atom property, const void* vdata, UInt32 size,
                 Atom type, SInt32 format)
 {
-    const UInt32 length       = 4 * XMaxRequestSize(display);
     const unsigned char* data = static_cast<const unsigned char*>(vdata);
+    if (format != 8 && format != 16 && format != 32) return false;
     UInt32 datumSize    = static_cast<UInt32>(format / 8);
     // format 32 on 64bit systems is 8 bytes not 4.
     if (format == 32) {
-        datumSize = sizeof(Atom);
+        datumSize = sizeof(long);
     }
+    if (size % datumSize != 0) return false;
+    // Leave room for the request header and never split one native slot.
+    const UInt32 length = (3 * XMaxRequestSize(display) / datumSize) * datumSize;
 
     // save errors
     bool error = false;
@@ -1693,20 +1698,6 @@ std::string XWindowsUtil::atomsToString(Display* display, const Atom* atom, UInt
         msg.erase(msg.size() - 2);
     }
     return msg;
-}
-
-void XWindowsUtil::convertAtomProperty(std::string& data)
-{
-    // as best i can tell, 64-bit systems don't pack Atoms into properties
-    // as 32-bit numbers but rather as the 64-bit numbers they are.  that
-    // seems wrong but we have to cope.  sometimes we'll get a list of
-    // atoms that's 8*n+4 bytes long, missing the trailing 4 bytes which
-    // should all be 0.  since we're going to reference the Atoms as
-    // 64-bit numbers we have to ensure the last number is a full 64 bits.
-    if (sizeof(Atom) != 4 && ((data.size() / 4) & 1) != 0) {
-        UInt32 zero = 0;
-        data.append(reinterpret_cast<char*>(&zero), sizeof(zero));
-    }
 }
 
 void XWindowsUtil::appendAtomData(std::string& data, Atom atom)

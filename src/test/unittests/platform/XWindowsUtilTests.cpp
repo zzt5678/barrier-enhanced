@@ -10,6 +10,8 @@
 
 #include "test/global/gtest.h"
 #include "platform/XWindowsUtil.h"
+#include <X11/Xatom.h>
+#include <cstring>
 
 #include <atomic>
 #include <chrono>
@@ -201,4 +203,31 @@ TEST(XWindowsUtilTests, errorLockDoesNotRouteForeignThreadErrorsToOwner)
         std::_Exit(runCrossThreadHandlerTest()),
         ::testing::ExitedWithCode(0),
         "");
+}
+
+TEST(XWindowsUtilTests, propertyRoundTripKeepsAllNativeAtomSlots)
+{
+    Display* display = XOpenDisplay(nullptr);
+    if (!display) GTEST_SKIP() << "Needs a private X display";
+    const Window window = XCreateSimpleWindow(display, DefaultRootWindow(display),
+        0, 0, 1, 1, 0, 0, 0);
+    struct Cleanup {
+        Display* d; Window w;
+        ~Cleanup() { XDestroyWindow(d, w); XCloseDisplay(d); }
+    } cleanup{display, window};
+    const Atom property = XInternAtom(display, "WEAVE_PRIVATE_SLOTS", False);
+    const Atom formats[]{XInternAtom(display,"TARGETS",False), XInternAtom(display,"UTF8_STRING",False),
+                         XInternAtom(display,"text/html",False), XInternAtom(display,"text/uri-list",False)};
+    for (unsigned n : {1u, 2u, 3u, 4u}) {
+        const auto bytes = n * sizeof(Atom);
+        ASSERT_TRUE(XWindowsUtil::setWindowProperty(display, window, property, formats, bytes, XA_ATOM, 32));
+        std::string result;
+        Atom type = None;
+        SInt32 bits = 0;
+        ASSERT_TRUE(XWindowsUtil::getWindowProperty(display, window, property, &result, &type, &bits, true));
+        EXPECT_EQ(XA_ATOM, type);
+        EXPECT_EQ(32, bits);
+        ASSERT_EQ(bytes, result.size());
+        EXPECT_EQ(0, std::memcmp(result.data(), formats, bytes));
+    }
 }

@@ -39,8 +39,11 @@ struct ContextItem {
     ContextKind kind = ContextKind::Unknown;
     QString summary;
     qint64 byteSize = 0;
+    int pathCount = 0;
+    QString firstFileName;
     QString previewRef;
     QString payloadRef;
+    QString payloadDigest; // In-memory check for managed history bytes only.
     QString mimeType;
     SensitivityLevel sensitivity = SensitivityLevel::Normal;
     QStringList suggestedActions;

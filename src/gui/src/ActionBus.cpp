@@ -7,6 +7,8 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QElapsedTimer>
+#include <functional>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -51,6 +53,9 @@ struct CopyBudget {
     int items = 0;
     qint64 bytes = 0;
     QSet<QString> visitedDirectories;
+    std::function<void(qint64,int)> progress;
+    QElapsedTimer lastUpdate;
+    qint64 copied = 0;
 };
 
 bool failCopy(QString* errorMessage, const QString& message)
@@ -159,8 +164,14 @@ bool copyRecursively(const QString& sourcePath,
             return failCopy(errorMessage, QStringLiteral("Read/write failed or source grew during inbox copy."));
         }
         copied += chunk.size();
+        budget.copied += chunk.size();
+        if (budget.progress && budget.lastUpdate.elapsed() >= 100) {
+            budget.progress(budget.copied, budget.items);
+            budget.lastUpdate.restart();
+        }
     }
-    if (!destination.flush()) {
+    if (source.error() != QFileDevice::NoError || copied != sourceInfo.size() ||
+        !destination.flush()) {
         return failCopy(errorMessage, QStringLiteral("Could not flush inbox output."));
     }
     destination.close();
@@ -184,16 +195,26 @@ bool copyRecursively(const QString& sourcePath, const QString& destinationPath, 
     return copyRecursively(sourcePath, destinationPath, budget, errorMessage);
 }
 
+bool pathIsInside(const QString& rootPath, const QString& path);
 // The temporary directory owns every partial output. Publishing stays on the
 // same filesystem and never replaces an existing destination.
 bool copyInboxBatch(const QStringList& paths, const QString& destination,
                     QString* errorMessage, int maxItems = kInboxCopyFileLimit,
-                    qint64 maxBytes = kInboxCopyByteLimit)
+                    qint64 maxBytes = kInboxCopyByteLimit,
+                    const std::function<void(qint64,int)>& progress = {})
 {
     if (paths.isEmpty()) {
         return failCopy(errorMessage, QStringLiteral("The file manifest is empty."));
     }
     const QDir inbox = QFileInfo(destination).dir();
+    const auto destinationRoot = inbox.canonicalPath();
+    for (const auto& path : paths) {
+        const QFileInfo source(path);
+        if (source.isDir() && (source.canonicalFilePath().isEmpty() ||
+            pathIsInside(source.canonicalFilePath(), destinationRoot))) {
+            return failCopy(errorMessage, ActionBus::tr("The selected folder contains the inbox. Choose a different folder."));
+        }
+    }
     const QString lockPath = inbox.filePath(".weave-inbox-copy.lock");
     if (QFileInfo(lockPath).isSymLink()) {
         return failCopy(errorMessage, QStringLiteral("Invalid inbox lock path."));
@@ -239,6 +260,8 @@ bool copyInboxBatch(const QStringList& paths, const QString& destination,
     CopyBudget budget;
     budget.maxItems = maxItems;
     budget.maxBytes = maxBytes;
+    budget.progress = progress;
+    budget.lastUpdate.start();
     QSet<QString> names;
     if (paths.size() > 1 && !QDir().mkpath(output)) {
         return failCopy(errorMessage, QStringLiteral("Could not create batch folder."));
@@ -266,6 +289,7 @@ bool copyInboxBatch(const QStringList& paths, const QString& destination,
     if (QThread::currentThread()->isInterruptionRequested()) {
         return failCopy(errorMessage, QStringLiteral("Inbox save cancelled."));
     }
+    if (progress) progress(budget.copied, budget.items);
     if (QFileInfo(destination).exists() || QFileInfo(destination).isSymLink() ||
         !QDir().rename(output, destination)) {
         return failCopy(errorMessage, QStringLiteral("Could not publish inbox item: %1").arg(destination));
@@ -336,7 +360,7 @@ bool pathIsInside(const QString& rootPath, const QString& path)
 
     const QString root = normalize(rootPath);
     const QString candidate = normalize(path);
-    return candidate == root || candidate.startsWith(root + QLatin1Char('/'));
+    return candidate == root || candidate.startsWith(root.endsWith('/') ? root : root + QLatin1Char('/'));
 }
 
 QString explorerArgumentForPath(const QString& path)
@@ -413,6 +437,7 @@ QList<ActionDescriptor> ActionBus::descriptorsForContext(const ContextItem& item
 
 QString ActionBus::labelForAction(const QString& actionId) const
 {
+    if (actionId == "copy_again") return tr("Copy again");
     if (actionId == QStringLiteral("open_link")) {
         return QStringLiteral("Open Link");
     }
@@ -460,12 +485,23 @@ bool ActionBus::execute(const QString& actionId,
         return false;
     }
 
+    // A modal confirmation spins the event loop. The selected history entry
+    // can disappear during the prompt, and QList pointers can be invalidated.
     if (item != nullptr && !confirmIfNeeded(*item, labelForAction(actionId), anchor)) {
         if (errorMessage != nullptr) {
             *errorMessage = QStringLiteral("The action was cancelled.");
         }
         return false;
     }
+
+    item = m_store->contextById(contextId);
+    if (actionId != "capture_screenshot" &&
+        (!item || item->expiresAt <= QDateTime::currentDateTimeUtc())) {
+        if (errorMessage) *errorMessage = tr("This item has expired. Copy the original again.");
+        return false;
+    }
+    if (actionId == "copy_again")
+        return m_store->copyToClipboard(contextId, errorMessage);
 
     bool success = false;
     QString detail;
@@ -703,9 +739,11 @@ bool ActionBus::saveContextToInbox(const ContextItem& item, QString* savedPath, 
     const auto result = std::make_shared<Result>();
     const QString contextId = item.id;
     const QString inboxPath = inbox.path();
-    m_inboxWorker = QThread::create([paths, destination, inboxPath, result]() {
+    m_inboxWorker = QThread::create([this, paths, destination, inboxPath, result]() {
         try {
-            result->success = copyInboxBatch(paths, destination, &result->detail);
+            result->success = copyInboxBatch(paths, destination, &result->detail,
+                kInboxCopyFileLimit, kInboxCopyByteLimit,
+                [this](qint64 bytes,int entries) { emit inboxProgress(bytes, entries); });
             if (result->success) {
                 if (!markInboxTargetManaged(destination)) {
                     result->success = false;

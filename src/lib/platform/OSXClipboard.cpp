@@ -26,6 +26,7 @@
 #include "platform/OSXClipboardPNGConverter.h"
 #include "platform/OSXClipboardHTMLConverter.h"
 #include "base/Log.h"
+#include "base/Unicode.h"
 #include "arch/XArch.h"
 
 #include <climits>
@@ -35,6 +36,20 @@
 #include <chrono>
 
 namespace {
+
+// Prefer the native UTF-8 flavor. The wire representation is already UTF-8,
+// so multilingual text does not need a conversion through the system encoding.
+class NativeUtf8Text final : public OSXClipboardAnyTextConverter {
+public:
+    CFStringRef getOSXFormat() const override { return CFSTR("public.utf8-plain-text"); }
+protected:
+    std::string doFromIClipboard(const std::string& data) const override {
+        return Unicode::isUTF8(data) ? data : std::string();
+    }
+    std::string doToIClipboard(const std::string& data) const override {
+        return Unicode::isUTF8(data) ? data : std::string();
+    }
+};
 
 // Pasteboard.h explicitly marks Carbon Pasteboard APIs not thread safe.
 // All instances, including private staging boards, serialize their native
@@ -73,56 +88,65 @@ std::string utf8FromCFString(CFStringRef value)
     return output;
 }
 
+// Checking availability must not ask a promised-data provider to render
+// every file URL twice. Only get() reads the actual URLs.
+bool hasFileUrls(PasteboardRef pboard)
+{
+    ItemCount count = 0;
+    if (PasteboardGetItemCount(pboard, &count) != noErr) return false;
+    for (ItemCount i = 1; i <= count; ++i) {
+        PasteboardItemID item;
+        PasteboardFlavorFlags flags;
+        if (PasteboardGetItemIdentifier(pboard, i, &item) == noErr &&
+            PasteboardGetItemFlavorFlags(pboard, item, kFileUrlFlavor(), &flags) == noErr)
+            return true;
+    }
+    return false;
+}
+
 std::vector<barrier::fs::path> readFileUrls(PasteboardRef pboard)
 {
     std::vector<barrier::fs::path> paths;
-    ItemCount itemCount = 0;
-    if (PasteboardGetItemCount(pboard, &itemCount) != noErr) {
-        return paths;
-    }
-
-    for (ItemCount i = 1; i <= itemCount; ++i) {
+    ItemCount count = 0;
+    if (PasteboardGetItemCount(pboard, &count) != noErr) return {};
+    std::size_t bytes = 0;
+    for (ItemCount i = 1; i <= count; ++i) {
         PasteboardItemID item;
-        if (PasteboardGetItemIdentifier(pboard, i, &item) != noErr) {
-            continue;
-        }
-
+        if (PasteboardGetItemIdentifier(pboard, i, &item) != noErr) return {};
         PasteboardFlavorFlags flags;
-        if (PasteboardGetItemFlavorFlags(pboard, item, kFileUrlFlavor(), &flags) != noErr) {
-            continue;
-        }
-
-        CFDataRef buffer = NULL;
-        if (PasteboardCopyItemFlavorData(pboard, item, kFileUrlFlavor(), &buffer) != noErr || buffer == NULL) {
-            if (buffer != NULL) {
-                CFRelease(buffer);
-            }
-            continue;
-        }
-
-        const std::string urlBytes(
-            reinterpret_cast<const char*>(CFDataGetBytePtr(buffer)),
-            static_cast<size_t>(CFDataGetLength(buffer)));
-        CFRelease(buffer);
-
-        CFURLRef url = CFURLCreateWithBytes(
-            kCFAllocatorDefault,
-            reinterpret_cast<const UInt8*>(urlBytes.data()),
-            urlBytes.size(),
-            kCFStringEncodingUTF8,
-            NULL);
-        if (url == NULL) {
-            continue;
-        }
-
+        if (PasteboardGetItemFlavorFlags(pboard, item, kFileUrlFlavor(), &flags) != noErr)
+            continue; // A separate text/preview item is not a file.
+        if (paths.size() >= RemoteFileClipboard::kMaxClipboardPathCount) return {};
+        CFDataRef raw = nullptr;
+        const OSStatus status = PasteboardCopyItemFlavorData(pboard, item, kFileUrlFlavor(), &raw);
+        OwnedCFData buffer(raw);
+        if (status != noErr || !buffer || CFDataGetLength(raw) <= 0 ||
+            CFDataGetLength(raw) > CFIndex(RemoteFileClipboard::kMaxNativeFileSelectionBytes)) return {};
+        CFURLRef url = CFURLCreateWithBytes(kCFAllocatorDefault, CFDataGetBytePtr(raw),
+            CFDataGetLength(raw), kCFStringEncodingUTF8, nullptr);
+        if (!url) return {};
+        std::unique_ptr<const __CFURL, decltype(&CFRelease)> owner(url, CFRelease);
+        std::unique_ptr<const __CFString, decltype(&CFRelease)> scheme(CFURLCopyScheme(url), CFRelease);
+        std::unique_ptr<const __CFString, decltype(&CFRelease)> host(CFURLCopyHostName(url), CFRelease);
+        if (!scheme || !CFEqual(scheme.get(), CFSTR("file")) ||
+            (host && CFStringGetLength(host.get()) &&
+             CFStringCompare(host.get(), CFSTR("localhost"), kCFCompareCaseInsensitive) != kCFCompareEqualTo))
+            return {};
         UInt8 pathBuffer[PATH_MAX];
-        if (CFURLGetFileSystemRepresentation(url, true, pathBuffer, sizeof(pathBuffer))) {
-            paths.push_back(barrier::fs::u8path(reinterpret_cast<const char*>(pathBuffer)));
-        }
-        CFRelease(url);
+        if (!CFURLGetFileSystemRepresentation(url, true, pathBuffer, sizeof(pathBuffer))) return {};
+        const std::string path(reinterpret_cast<const char*>(pathBuffer));
+        if (!RemoteFileClipboard::validatePathUtf8ForAppend(paths.size(), bytes, path)) return {};
+        bytes += path.size();
+        paths.push_back(barrier::fs::u8path(path));
     }
-
     return paths;
+}
+
+// Carbon may assign 1-based indexes to items it enumerates. Keep our
+// explicit file IDs separate from that range and the preview item's ID.
+PasteboardItemID fileItem(std::size_t index)
+{
+    return reinterpret_cast<PasteboardItemID>(RemoteFileClipboard::kMaxClipboardPathCount + 1 + index);
 }
 
 bool writeFileUrls(PasteboardRef pboard, const std::vector<barrier::fs::path>& paths)
@@ -155,7 +179,7 @@ bool writeFileUrls(PasteboardRef pboard, const std::vector<barrier::fs::path>& p
 
         const OSStatus status = PasteboardPutItemFlavor(
             pboard,
-            reinterpret_cast<PasteboardItemID>(static_cast<std::uintptr_t>(i + 1)),
+            fileItem(i),
             kFileUrlFlavor(),
             dataRef,
             kPasteboardFlavorNoFlags);
@@ -182,6 +206,7 @@ OSXClipboard::OSXClipboard(CFStringRef pasteboardName) :
     m_converters.push_back(std::make_unique<OSXClipboardHTMLConverter>());
     m_converters.push_back(std::make_unique<OSXClipboardBMPConverter>());
     m_converters.push_back(std::make_unique<OSXClipboardPNGConverter>());
+    m_converters.push_back(std::make_unique<NativeUtf8Text>());
     m_converters.push_back(std::make_unique<OSXClipboardUTF16Converter>());
     m_converters.push_back(std::make_unique<OSXClipboardTextConverter>());
 
@@ -217,6 +242,7 @@ OSXClipboard::copyTo(IClipboard* dst) const
 {
     std::lock_guard<std::recursive_mutex> lock(pasteboardMutex);
     m_readTimings = {};
+    m_textReadFailed = false;
     assert(dst != NULL);
     const Time time = getTime();
     if (!open(time)) {
@@ -244,16 +270,23 @@ OSXClipboard::copyTo(IClipboard* dst) const
     if (!png.empty()) {
         dst->add(kPNG, png);
     }
+    bool havePayload = !png.empty();
     for (SInt32 format = 0; format != kNumFormats; ++format) {
         const EFormat eFormat = static_cast<EFormat>(format);
         if (eFormat == kPNG || (eFormat == kBitmap && !png.empty())) {
             continue;
         }
         if (has(eFormat)) {
-            dst->add(eFormat, get(eFormat));
+            const auto payload = get(eFormat);
+            if (eFormat == kFileList && payload.empty()) return false;
+            if (eFormat == kText && m_textReadFailed) continue;
+            havePayload |= !payload.empty();
+            dst->add(eFormat, payload);
         }
     }
-    return true;
+    // A failed promise is not an intentional empty string. Still accept an
+    // independent file or image when its optional text flavor is unavailable.
+    return !m_textReadFailed || havePayload;
 }
 
     bool
@@ -261,7 +294,7 @@ OSXClipboard::empty()
 {
     std::lock_guard<std::recursive_mutex> lock(pasteboardMutex);
     m_writeFailed = false;
-    m_writtenFormats.fill(false);
+    m_writtenFlavors.clear();
     LOG((CLOG_DEBUG "emptying clipboard"));
     if (m_pboard == NULL)
         return false;
@@ -304,7 +337,10 @@ void OSXClipboard::add(EFormat format, const std::string& data)
             payload.mode == RemoteFileClipboard::Mode::MaterializedPaths) {
             const bool written = writeFileUrls(m_pboard, payload.paths);
             m_writeFailed = !written || m_writeFailed;
-            m_writtenFormats[kFileList] = written;
+            if (written) {
+                for (std::size_t i = 0; i < payload.paths.size(); ++i)
+                    m_writtenFlavors.push_back({fileItem(i), kFileUrlFlavor()});
+            }
         }
         else {
             m_writeFailed = true;
@@ -333,12 +369,16 @@ void OSXClipboard::add(EFormat format, const std::string& data)
 
         // skip converters for other formats
         if (converter->getFormat() == format) {
+            CFStringRef flavorType = converter->getOSXFormat();
             std::string osXData = converter->fromIClipboard(data);
+            // Locale text is only a compatibility representation. If it
+            // cannot round-trip exactly, keep the UTF-8 and UTF-16 flavors.
+            if (format == IClipboard::kText && CFEqual(flavorType, CFSTR("public.plain-text")) &&
+                converter->toIClipboard(osXData) != data) continue;
             if (osXData.empty() && !data.empty()) {
                 m_writeFailed = true;
                 continue;
             }
-            CFStringRef flavorType = converter->getOSXFormat();
             OwnedCFData dataRef(CFDataCreate(kCFAllocatorDefault,
                 reinterpret_cast<const UInt8*>(osXData.data()), osXData.size()));
             if (!dataRef) {
@@ -346,7 +386,7 @@ void OSXClipboard::add(EFormat format, const std::string& data)
                 LOG((CLOG_WARN "could not allocate clipboard flavor data"));
                 continue;
             }
-            PasteboardItemID itemID = 0;
+            PasteboardItemID itemID = reinterpret_cast<PasteboardItemID>(std::uintptr_t{1});
 
             const OSStatus status = PasteboardPutItemFlavor(
                 m_pboard,
@@ -359,7 +399,7 @@ void OSXClipboard::add(EFormat format, const std::string& data)
                 LOG((CLOG_WARN "could not publish clipboard flavor: error %i", status));
                 continue;
             }
-            m_writtenFormats[format] = true;
+            m_writtenFlavors.push_back({itemID, flavorType});
 
             LOG((CLOG_DEBUG "added %d bytes to clipboard format: %d", data.size(), format));
         }
@@ -401,7 +441,7 @@ OSXClipboard::has(EFormat format) const
 
     if (format == IClipboard::kFileList) {
         const auto began = ClipboardClock::now();
-        const bool result = !readFileUrls(m_pboard).empty();
+        const bool result = hasFileUrls(m_pboard);
         m_readTimings.nativeReadMilliseconds += elapsedMilliseconds(began);
         return result;
     }
@@ -432,6 +472,7 @@ OSXClipboard::has(EFormat format) const
 std::string OSXClipboard::get(EFormat format) const
 {
     std::lock_guard<std::recursive_mutex> lock(pasteboardMutex);
+    if (format == kText) m_textReadFailed = true;
     CFStringRef type;
     PasteboardItemID item = nullptr;
     std::string result;
@@ -499,6 +540,7 @@ std::string OSXClipboard::get(EFormat format) const
 
     const auto conversionBegan = ClipboardClock::now();
     auto converted = converter->toIClipboard(result);
+    if (format == kText) m_textReadFailed = !result.empty() && converted.empty();
     m_readTimings.conversionMilliseconds += elapsedMilliseconds(conversionBegan);
     return converted;
 }
@@ -525,46 +567,19 @@ OSXClipboard::publish(const IClipboard* src, const std::function<bool()>& stillC
         LOG((CLOG_WARN "macOS clipboard preparation failed while converting source formats"));
         return PublishResult::Failed;
     }
-    struct Flavor {
-        PasteboardItemID item;
-        std::shared_ptr<const __CFString> type;
-        OwnedCFData data;
-    };
-    std::vector<Flavor> flavors;
-    ItemCount count = 0;
-    if (PasteboardGetItemCount(staged.m_pboard, &count) != noErr) return PublishResult::Failed;
-    for (ItemCount i = 1; i <= count; ++i) {
-        PasteboardItemID item;
-        CFArrayRef types = nullptr;
-        if (PasteboardGetItemIdentifier(staged.m_pboard, i, &item) != noErr ||
-            PasteboardCopyItemFlavors(staged.m_pboard, item, &types) != noErr || !types) {
-            if (types) CFRelease(types);
+    // A pasteboard can expose synthesized flavors and remap enumerated
+    // item identifiers. Prepare exactly the pairs we wrote, in selection
+    // order. A missing item aborts before the live clipboard is cleared.
+    std::vector<OwnedCFData> buffers;
+    buffers.reserve(staged.m_writtenFlavors.size());
+    for (const auto& flavor : staged.m_writtenFlavors) {
+        CFDataRef data = nullptr;
+        const auto status = PasteboardCopyItemFlavorData(staged.m_pboard, flavor.item, flavor.type, &data);
+        buffers.emplace_back(data);
+        if (status != noErr || !data) {
+            LOG((CLOG_WARN "macOS clipboard preparation could not read staged flavor %s: error=%d",
+                utf8FromCFString(flavor.type).c_str(), status));
             return PublishResult::Failed;
-        }
-        std::unique_ptr<const __CFArray, decltype(&CFRelease)> ownedTypes(types, CFRelease);
-        for (CFIndex j = 0; j < CFArrayGetCount(types); ++j) {
-            const auto type = static_cast<CFStringRef>(CFArrayGetValueAtIndex(types, j));
-            // Carbon lists synthesized flavors too (for example public.pvr
-            // for a PNG), some of which cannot actually be rendered. Only
-            // transfer representations explicitly written during preparation.
-            bool written = staged.m_writtenFormats[kFileList] && CFEqual(type, kFileUrlFlavor());
-            for (const auto& converter : staged.m_converters) {
-                if (staged.m_writtenFormats[converter->getFormat()] && CFEqual(type, converter->getOSXFormat())) {
-                    written = true;
-                    break;
-                }
-            }
-            if (!written) continue;
-            CFDataRef data = nullptr;
-            const auto status = PasteboardCopyItemFlavorData(staged.m_pboard, item, type, &data);
-            OwnedCFData ownedData(data);
-            if (status != noErr || !ownedData) {
-                LOG((CLOG_WARN "macOS clipboard preparation could not read staged flavor %s: error=%d",
-                    utf8FromCFString(type).c_str(), status));
-                return PublishResult::Failed;
-            }
-            CFRetain(type);
-            flavors.push_back({item, {type, CFRelease}, std::move(ownedData)});
         }
     }
     // This final check admits an indivisible native commit. Cancellation after
@@ -581,9 +596,10 @@ OSXClipboard::publish(const IClipboard* src, const std::function<bool()>& stillC
         ~CommitTiming() { if (timings) timings->commitMilliseconds = elapsedMilliseconds(began); }
     } commitTiming{timings, ClipboardClock::now()};
     if (!empty()) return PublishResult::Failed;
-    for (const auto& flavor : flavors) {
-        if (PasteboardPutItemFlavor(m_pboard, flavor.item, flavor.type.get(),
-                flavor.data.get(), kPasteboardFlavorNoFlags) != noErr) {
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+        const auto& flavor = staged.m_writtenFlavors[i];
+        if (PasteboardPutItemFlavor(m_pboard, flavor.item, flavor.type,
+                buffers[i].get(), kPasteboardFlavorNoFlags) != noErr) {
             // Consume our partial write without mistaking it for a fresh local
             // copy. A real external change still wins and must be exported.
             return changed() ? PublishResult::Superseded : PublishResult::FailedAfterCommit;

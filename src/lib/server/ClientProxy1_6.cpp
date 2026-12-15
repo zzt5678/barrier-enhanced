@@ -81,28 +81,42 @@ ClientProxy1_6::~ClientProxy1_6()
 }
 
 void
+ClientProxy1_6::setClipboardDirty(ClipboardID id, bool dirty)
+{
+    if (id >= kClipboardEnd) return;
+    // Server marks every destination when ownership or payload changes.
+    // An earlier async completion cannot clear this revision, and an
+    // inactive screen must not replay the prior bytes on bulk attachment.
+    m_latestClipboardSendAttempt[id] = 0;
+    m_cachedForSend[id] = false;
+    ClientProxy1_5::setClipboardDirty(id, dirty);
+}
+
+void
 ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard* clipboard)
 {
+    if (id >= kClipboardEnd || !clipboard) return;
     if (m_server != NULL && !m_server->clipboardAllowed(this)) return;
     // ignore if this clipboard is already clean
     if (m_clipboard[id].m_dirty) {
-        // Clipboard and primary selection share a sender, not ownership.
-        // Preserve this caller's snapshot for the retry without cancelling
-        // an unrelated image transfer or consuming its completion.
-        if (m_clipboardSendThread != NULL && m_clipboardSendId != id) {
-            Clipboard::copy(&m_clipboard[id].m_clipboard, clipboard);
-            scheduleClipboardSendRetry();
-            return;
-        }
-        if (!cleanupClipboardSendThread(true)) {
-            LOG((CLOG_WARN "clipboard %d send skipped for \"%s\" because previous sender is still stopping",
-                id, getName().c_str()));
+        if (!cleanupClipboardSendThread(false)) {
+            if (m_clipboardSendThread) {
+                // The sender owns immutable bytes. Retain a newer snapshot
+                // before its caller goes away. A repeated request for the
+                // same revision must not cancel an ongoing transfer.
+                if (!m_cachedForSend[id]) {
+                    m_cachedForSend[id] = Clipboard::copy(&m_clipboard[id].m_clipboard, clipboard);
+                    if (m_cachedForSend[id] && m_clipboardSendId == id && m_clipboardChunker)
+                        m_clipboardChunker->interruptFile();
+                }
+                scheduleClipboardSendRetry();
+            }
             return;
         }
         if (!m_clipboard[id].m_dirty) {
             return;
         }
-        if (id == kClipboardClipboard && clipboard != NULL &&
+        if (id == kClipboardClipboard &&
             RemoteFileClipboard::containsFileList(*clipboard) &&
             !supportsTransactionalFileTransfer()) {
             LOG((CLOG_WARN
@@ -112,7 +126,8 @@ ClientProxy1_6::setClipboard(ClipboardID id, const IClipboard* clipboard)
             return;
         }
 
-        Clipboard::copy(&m_clipboard[id].m_clipboard, clipboard);
+        m_cachedForSend[id] = Clipboard::copy(&m_clipboard[id].m_clipboard, clipboard);
+        if (!m_cachedForSend[id]) return;
 
         std::shared_ptr<const std::string> data(
             new std::string(m_clipboard[id].m_clipboard.marshall()));
@@ -191,12 +206,12 @@ ClientProxy1_6::retryOneDirtyClipboard()
     }
 
     ClipboardID retryId = kClipboardEnd;
-    if (m_clipboard[kClipboardClipboard].m_dirty) {
+    if (m_clipboard[kClipboardClipboard].m_dirty && m_cachedForSend[kClipboardClipboard]) {
         retryId = kClipboardClipboard;
     }
     else {
         for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-            if (m_clipboard[id].m_dirty) {
+            if (m_clipboard[id].m_dirty && m_cachedForSend[id]) {
                 retryId = id;
                 break;
             }
@@ -211,6 +226,11 @@ ClientProxy1_6::retryOneDirtyClipboard()
     setClipboard(retryId, &snapshot);
     if (m_clipboardSendThread != NULL) {
         scheduleClipboardSendRetry();
+    }
+    else if (!m_clipboard[retryId].m_dirty) {
+        for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
+            if (m_clipboard[id].m_dirty && m_cachedForSend[id]) scheduleClipboardSendRetry();
+        }
     }
 }
 
@@ -247,7 +267,8 @@ ClientProxy1_6::queueFileClipboardMetadata(const IClipboard* clipboard)
             channel, attempt)) {
         return false;
     }
-    Clipboard::copy(&m_clipboard[kClipboardClipboard].m_clipboard, clipboard);
+    m_cachedForSend[kClipboardClipboard] =
+        Clipboard::copy(&m_clipboard[kClipboardClipboard].m_clipboard, clipboard);
     m_clipboard[kClipboardClipboard].m_dirty = false;
     return true;
 }
@@ -318,9 +339,10 @@ ClientProxy1_6::cleanupClipboardSendThread(bool cancel)
             }
             return false;
         }
-        if (m_clipboardSendResultAvailable && m_clipboardSendId < kClipboardEnd) {
-            const bool routeFailed = m_clipboardSendAttempt &&
-                m_clipboardSendAttempt->failed();
+        if (m_clipboardSendResultAvailable && m_clipboardSendId < kClipboardEnd &&
+            m_clipboardSendAttempt &&
+            m_latestClipboardSendAttempt[m_clipboardSendId] == m_clipboardSendAttempt->attemptId()) {
+            const bool routeFailed = m_clipboardSendAttempt->failed();
             m_clipboard[m_clipboardSendId].m_dirty =
                 !m_clipboardSendSucceeded || routeFailed;
         }
@@ -376,12 +398,8 @@ ClientProxy1_6::handleClipboardSendingChunk(ClipboardChunk* chunk)
         if (attempt && id < kClipboardEnd && attempt->id() == id &&
             m_latestClipboardSendAttempt[id] == attempt->attemptId()) {
             m_clipboard[id].m_dirty = true;
-            if (m_clipboardSendAttempt == attempt) {
-                m_clipboardSendSucceeded = false;
-            }
-        }
-        if (m_clipboardChunker) {
-            m_clipboardChunker->interruptFile();
+            if (m_clipboardSendAttempt == attempt && m_clipboardChunker)
+                m_clipboardChunker->interruptFile();
         }
         return;
     }
@@ -396,9 +414,6 @@ ClientProxy1_6::handleClipboardSendingChunk(ClipboardChunk* chunk)
         if (attempt && id < kClipboardEnd && attempt->id() == id &&
             m_latestClipboardSendAttempt[id] == attempt->attemptId()) {
             m_clipboard[id].m_dirty = true;
-            if (m_clipboardSendAttempt == attempt) {
-                m_clipboardSendSucceeded = false;
-            }
         }
         throw;
     }

@@ -17,9 +17,13 @@
         <file>icons/platform/DEVICON-LICENSE</file>
         <file>icons/platform/SOURCES.md</file>
         <file>icons/workspace/devices.png</file>
+        <file>icons/workspace/devices.svg</file>
         <file>icons/workspace/transfers.png</file>
+        <file>icons/workspace/transfers.svg</file>
         <file>icons/workspace/settings.png</file>
+        <file>icons/workspace/settings.svg</file>
         <file>icons/workspace/folder.png</file>
+        <file>icons/workspace/folder.svg</file>
         <file>icons/workspace/COPYRIGHT</file>
         <file>icons/workspace/trash.png</file>
         <file>lang/gui_ar.qm</file>

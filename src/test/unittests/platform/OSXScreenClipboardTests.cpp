@@ -30,6 +30,7 @@ std::atomic<bool> countPrivateSynchronizes{false};
 std::atomic<unsigned> privateSynchronizes{0};
 std::atomic<unsigned> failPrivatePutNumber{0};
 std::atomic<bool> failedPrivatePut{false};
+std::atomic<bool> failPrivateTextRead{false};
 std::atomic<bool> blockPrivateRead{false};
 std::atomic<bool> privateReadEntered{false};
 std::atomic<bool> injectLocalAfterPrivateRead{false};
@@ -77,12 +78,16 @@ extern "C" OSStatus PasteboardCopyItemFlavorData(PasteboardRef board,
 {
     using Function = OSStatus (*)(PasteboardRef, PasteboardItemID, CFStringRef, CFDataRef*);
     static const auto native = reinterpret_cast<Function>(dlsym(RTLD_NEXT, "PasteboardCopyItemFlavorData"));
-    if (delayPrivateReads.load() || injectLocalDuringPreparation.load() || blockPreparation.load() ||
+    if (delayPrivateReads.load() || failPrivateTextRead.load() || injectLocalDuringPreparation.load() || blockPreparation.load() ||
         blockPrivateRead.load() || injectLocalAfterPrivateRead.load()) {
         CFStringRef name = nullptr;
         if (PasteboardCopyName(board, &name) == noErr && name != nullptr) {
             const bool isolated = CFEqual(name, privateName);
             CFRelease(name);
+            if (isolated && failPrivateTextRead.load() && CFEqual(flavor, CFSTR("public.utf8-plain-text"))) {
+                *data = nullptr;
+                return badPasteboardFlavorErr;
+            }
             if (isolated && blockPrivateRead.load()) {
                 privateReadEntered = true;
                 const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -330,6 +335,123 @@ TEST(OSXClipboardWorkerTests, cancelDoesNotDeliverPriorLifetimePublicationComple
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     ASSERT_TRUE(snapshot);
     EXPECT_TRUE(worker.takePublications().empty());
+}
+
+TEST(OSXClipboardSnapshotTests, failedTextReadCannotPublishAnEmptyReplacement)
+{
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "not empty");
+    failPrivateTextRead = true;
+    struct Reset { ~Reset() { failPrivateTextRead = false; } } reset;
+    Clipboard result;
+    EXPECT_FALSE(writer.copyTo(&result));
+    failPrivateTextRead = false;
+    ASSERT_TRUE(writer.copyTo(&result));
+    ASSERT_TRUE(result.open(0));
+    EXPECT_EQ("not empty", result.get(IClipboard::kText));
+    result.close();
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "");
+    EXPECT_TRUE(writer.copyTo(&result));
+    ASSERT_TRUE(result.open(0));
+    EXPECT_TRUE(result.has(IClipboard::kText));
+    EXPECT_TRUE(result.get(IClipboard::kText).empty());
+    result.close();
+}
+
+TEST(OSXClipboardPublicationTests, nonLatinFirstCharacterAndEmojiSurviveStagingAndNativeRead)
+{
+    OSXClipboard board(privateName);
+    for (const auto& text : {std::string(u8"中文开头 👋\n\t原样保留  "),
+                             std::string(u8"👩‍💻 运行成功"), std::string(u8"abc 中文 末行")}) {
+        Clipboard source;
+        ASSERT_TRUE(source.open(0));
+        ASSERT_TRUE(source.empty());
+        source.add(IClipboard::kText, text);
+        const auto html = "<strong>" + text + "</strong>";
+        source.add(IClipboard::kHTML, html);
+        source.close();
+        ASSERT_EQ(OSXClipboard::PublishResult::Succeeded, board.publish(&source, []{ return true; }));
+        const auto snapshot = OSXClipboardSnapshot::read(privateName, []{ return true; });
+        ASSERT_TRUE(snapshot.data);
+        Clipboard result;
+        result.unmarshall(*snapshot.data, 0);
+        ASSERT_TRUE(result.open(0));
+        EXPECT_EQ(text, result.get(IClipboard::kText));
+        EXPECT_EQ(html, result.get(IClipboard::kHTML));
+        result.close();
+    }
+}
+
+TEST(OSXClipboardPublicationTests, repeatedFileSelectionsRemainDistinctAfterTextAndImages)
+{
+    OSXClipboard destination(privateName);
+    std::vector<unsigned char> encoded;
+    ASSERT_EQ(0u, lodepng::encode(encoded, std::vector<unsigned char>{64, 91, 128, 255}, 1, 1));
+    const std::string png(encoded.begin(), encoded.end());
+    for (unsigned i = 0; i < 12; ++i) {
+        SCOPED_TRACE(i);
+        Clipboard source;
+        ASSERT_TRUE(source.open(0));
+        ASSERT_TRUE(source.empty());
+        source.add(IClipboard::kText, i % 2 ? "📷 图片" : "");
+        source.add(IClipboard::kPNG, png);
+        source.close();
+        ASSERT_EQ(OSXClipboard::PublishResult::Succeeded, destination.publish(&source, []{ return true; }));
+        RemoteFileClipboard::Data files;
+        files.mode = RemoteFileClipboard::Mode::MaterializedPaths;
+        files.sessionId = RemoteFileClipboard::createSessionId();
+        for (unsigned j = 0; j < (1u << (i % 4)); ++j) {
+            const auto path = u8"/tmp/选择 #" + std::to_string(i) + "_" + std::to_string(j) + " %.png";
+            files.paths.push_back(barrier::fs::u8path(path));
+        }
+        ASSERT_TRUE(source.open(0));
+        ASSERT_TRUE(source.empty());
+        source.add(IClipboard::kFileList, RemoteFileClipboard::serialize(files));
+        source.close();
+        ASSERT_EQ(OSXClipboard::PublishResult::Succeeded, destination.publish(&source, []{ return true; }));
+        const auto snapshot = OSXClipboardSnapshot::read(privateName, []{ return true; });
+        ASSERT_TRUE(snapshot.data);
+        Clipboard result;
+        result.unmarshall(*snapshot.data, 0);
+        ASSERT_TRUE(result.open(0));
+        RemoteFileClipboard::Data actual;
+        ASSERT_TRUE(RemoteFileClipboard::parseLocalClipboard(result.get(IClipboard::kFileList),actual));
+        ASSERT_EQ(files.paths, actual.paths);
+        result.close();
+    }
+    EXPECT_TRUE(destination.empty());
+}
+
+TEST(OSXClipboardWorkerTests, foregroundActivityCatchesDelayedCopyBeforeIdlePoll)
+{
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "before");
+    OSXClipboardWorker worker(privateName, OSXClipboardWorker::readInProcess);
+    worker.poll(6, true);
+    const auto start = std::chrono::steady_clock::now();
+    UInt32 sequence = 0;
+    while (!worker.takeReady(&sequence) && std::chrono::steady_clock::now() - start < std::chrono::seconds(1))
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_EQ(6u, sequence);
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "next");
+    const auto began = std::chrono::steady_clock::now();
+    while (!worker.takeReady(&sequence) && std::chrono::steady_clock::now()-began < std::chrono::milliseconds(500)) {
+        worker.poll(7);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_EQ(7u, sequence);
+    std::shared_ptr<const String> bytes;
+    ASSERT_TRUE(worker.snapshot(&bytes, nullptr));
+    Clipboard result;
+    result.unmarshall(*bytes, 0);
+    ASSERT_TRUE(result.open(0));
+    EXPECT_EQ("next", result.get(IClipboard::kText));
+    result.close();
 }
 
 TEST(OSXClipboardWorkerTests, completionPollingDoesNotMultiplyIdleNativePolling)
@@ -710,6 +832,77 @@ TEST(OSXClipboardWorkerTests, timedOutUnchangedProviderIsNotImmediatelyRetried)
     EXPECT_FALSE(worker.snapshot(&data,nullptr));
 }
 
+TEST(OSXClipboardWorkerTests, newCopyInterruptsOldStalledReader)
+{
+    BlockedClipboardHelper helper;
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "stale");
+    std::atomic<unsigned> attempts{0};
+    OSXClipboardWorker worker(privateName,
+        [&](OSXClipboard&, CFStringRef name, const std::function<bool()>& current) {
+            if (++attempts == 1)
+                return OSXClipboardSnapshot::read(name, current, std::chrono::seconds(2), helper.executable);
+            return OSXClipboardSnapshot::read(name, current);
+        });
+    worker.poll(19);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!helper.pid() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto pid = helper.pid();
+    ASSERT_GT(pid, 0);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "  fresh copy\n第二行  ");
+    const auto began = std::chrono::steady_clock::now();
+    std::shared_ptr<const String> bytes;
+    while (!worker.snapshot(&bytes, nullptr) &&
+           std::chrono::steady_clock::now() - began < std::chrono::seconds(1))
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_TRUE(bytes) << "a new local copy waited for the stale reader deadline";
+    std::fprintf(stderr, "private clipboard stale reader replacement: %.1fms\n",
+        std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count());
+    EXPECT_EQ(2u, attempts.load());
+    EXPECT_EQ(-1, waitpid(pid, nullptr, WNOHANG));
+    EXPECT_EQ(ECHILD, errno);
+    Clipboard result;
+    result.unmarshall(*bytes, 0);
+    ASSERT_TRUE(result.open(0));
+    EXPECT_EQ("  fresh copy\n第二行  ", result.get(IClipboard::kText));
+    result.close();
+}
+
+TEST(OSXClipboardWorkerTests, temporaryProviderStallRetriesWithoutANewCopy)
+{
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "retry after temporary delay");
+    std::atomic<unsigned> attempts{0};
+    OSXClipboardWorker worker(privateName,
+        [&](OSXClipboard& board, CFStringRef name, const std::function<bool()>& current) {
+            if (++attempts == 1) {
+                OSXClipboardSnapshotResult failure;
+                failure.timedOut = true;
+                return failure;
+            }
+            return OSXClipboardWorker::readInProcess(board, name, current);
+        });
+    const auto start = std::chrono::steady_clock::now();
+    std::shared_ptr<const String> bytes;
+    while (!worker.snapshot(&bytes, nullptr) &&
+           std::chrono::steady_clock::now() - start < std::chrono::seconds(4)) {
+        worker.poll(29);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_TRUE(bytes);
+    EXPECT_EQ(2u, attempts.load());
+    EXPECT_GT(std::chrono::steady_clock::now()-start, std::chrono::seconds(1));
+    Clipboard result;
+    result.unmarshall(*bytes, 0);
+    ASSERT_TRUE(result.open(0));
+    EXPECT_EQ("retry after temporary delay", result.get(IClipboard::kText));
+    result.close();
+}
+
 TEST(OSXClipboardWorkerTests, defaultProcessReaderPublishesPrivateSnapshot)
 {
     OSXClipboard writer(privateName);
@@ -799,4 +992,175 @@ TEST(OSXClipboardSnapshotTests, nativePromisedDataStallIsBoundedWithoutTouchingG
         verifyNativePromisedDataDeadline();
         _exit(::testing::Test::HasFailure() ? 1 : 0);
     }, ::testing::ExitedWithCode(0), "");
+}
+
+TEST(OSXScreenClipboardTests, remoteSelectionShouldNotOverwriteCommandC)
+{
+    EventQueue events;
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "lab-local-copy");
+    OSXScreen screen(&events,false,false,privateName,OSXClipboardWorker::readInProcess);
+    Clipboard highlight;
+    ASSERT_TRUE(highlight.open(0));ASSERT_TRUE(highlight.empty());
+    highlight.add(IClipboard::kText,"lab-only-selected");
+    highlight.close();
+    screen.setClipboard(kClipboardSelection,&highlight);
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    writer.synchronize();
+    ASSERT_TRUE(writer.open(0));
+    EXPECT_EQ("lab-local-copy",writer.get(IClipboard::kText));
+    writer.close();
+    EXPECT_TRUE(writer.empty());
+}
+
+TEST(OSXScreenClipboardTests, selectionShouldNotCancelRealRemoteCopy)
+{
+    EventQueue events;
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText,"lab-A");
+    OSXScreen screen(&events,false,false,privateName,OSXClipboardWorker::readInProcess);
+    Clipboard incoming;
+    ASSERT_TRUE(incoming.open(0));ASSERT_TRUE(incoming.empty());
+    incoming.add(IClipboard::kText,"lab-B");incoming.close();
+    ASSERT_TRUE(screen.setClipboard(kClipboardClipboard,&incoming));
+    ASSERT_TRUE(incoming.open(0));ASSERT_TRUE(incoming.empty());
+    incoming.add(IClipboard::kText,"lab-unrelated-selection");incoming.close();
+    screen.setClipboardSnapshot(kClipboardSelection,std::make_shared<const String>(incoming.marshall()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    writer.synchronize();
+    ASSERT_TRUE(writer.open(0));
+    EXPECT_EQ("lab-B",writer.get(IClipboard::kText));
+    writer.close();
+    EXPECT_TRUE(writer.empty());
+}
+
+TEST(OSXClipboardWorkerTests, foregroundCopySurvivesImmediateLeaveAndBackgroundDoesNotExport)
+{
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText,"lab-start");
+    std::atomic<unsigned> reads{0};
+    OSXClipboardWorker worker(privateName,
+        [&](OSXClipboard& board, CFStringRef name, const std::function<bool()>& current) {
+            ++reads;
+            return OSXClipboardWorker::readInProcess(board, name, current);
+        });
+    auto waitText = [&](const std::string& expected) {
+        const auto end = std::chrono::steady_clock::now()+std::chrono::seconds(1);
+        UInt32 seq = 0;
+        while(std::chrono::steady_clock::now()<end) {
+            if (worker.takeReady(&seq)) {
+                std::shared_ptr<const String> out;
+                if(!worker.snapshot(&out,nullptr))return false;
+                Clipboard data;
+                data.unmarshall(*out,0);
+                data.open(0);const auto text=data.get(IClipboard::kText);data.close();
+                return text==expected;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    };
+    worker.poll(2,false,true);
+    ASSERT_TRUE(waitText("lab-start"));
+    // A local copy just before departure must not wait for an idle poll.
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText,"lab-last-local");
+    worker.poll(2,true,false);
+    ASSERT_TRUE(waitText("lab-last-local"));
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText,"lab-background");
+    for(int i=0;i<5;++i){
+        std::this_thread::sleep_for(std::chrono::milliseconds(105));
+        worker.poll(2,true,false);
+    }
+    UInt32 seq=0;
+    EXPECT_FALSE(worker.takeReady(&seq));
+    EXPECT_EQ(2u, reads.load());
+    worker.poll(4,true,true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    EXPECT_FALSE(worker.takeReady(&seq));
+    EXPECT_EQ(2u, reads.load());
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText,"lab-returned");
+    worker.poll(4,true,true);
+    EXPECT_TRUE(waitText("lab-returned"));
+    EXPECT_EQ(3u, reads.load());
+    EXPECT_TRUE(writer.empty());
+}
+
+TEST(OSXClipboardWorkerTests, inactiveStartupDoesNotExportOldValueOnEntry)
+{
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "lab-preexisting");
+    std::atomic<unsigned> reads{0};
+    OSXClipboardWorker worker(privateName,
+        [&](OSXClipboard& board, CFStringRef name, const std::function<bool()>& current) {
+            ++reads;
+            return OSXClipboardWorker::readInProcess(board, name, current);
+        });
+    privateSynchronizes = 0;
+    countPrivateSynchronizes = true;
+    struct Reset { ~Reset(){countPrivateSynchronizes = false;} } reset;
+    worker.poll(0, false, false);
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+    while(privateSynchronizes.load()<2 && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_GE(privateSynchronizes.load(),2u);
+    // A background app updates the private pasteboard between the last
+    // inactive tick and the pointer arriving. Do not export it as a new copy.
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "lab-late-background");
+    worker.poll(1, true, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    EXPECT_EQ(0u,reads.load());
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "lab-fresh");
+    worker.poll(1, true, true);
+    UInt32 seq=0;
+    while(!worker.takeReady(&seq) && std::chrono::steady_clock::now()<deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(1u,seq);
+    EXPECT_EQ(1u,reads.load());
+    EXPECT_TRUE(writer.empty());
+}
+
+TEST(OSXClipboardWorkerTests, lateBackgroundChangeCannotVetoIncomingForegroundCopy)
+{
+    OSXClipboard writer(privateName);
+    ASSERT_TRUE(writer.empty());
+    OSXClipboardWorker worker(privateName, OSXClipboardWorker::readInProcess);
+    Clipboard remote;
+    ASSERT_TRUE(remote.open(0));
+    ASSERT_TRUE(remote.empty());
+    remote.add(IClipboard::kText, "active desk");
+    remote.close();
+    auto bytes = std::make_shared<const String>(remote.marshall());
+    privateSynchronizes = 0;
+    countPrivateSynchronizes = true;
+    struct Reset { ~Reset() { countPrivateSynchronizes = false; } } reset;
+    worker.poll(2, false, false);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (privateSynchronizes.load() < 2 && std::chrono::steady_clock::now() < end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    ASSERT_GE(privateSynchronizes.load(), 2u);
+    ASSERT_TRUE(writer.empty());
+    writer.add(IClipboard::kText, "unfocused helper");
+    worker.poll(3, true, true);
+    ASSERT_TRUE(worker.publish(kClipboardClipboard, bytes, 123));
+    std::vector<IScreen::ClipboardPublicationInfo> completions;
+    do {
+        completions = worker.takePublications();
+        if (completions.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    } while (completions.empty() && std::chrono::steady_clock::now() < end);
+    ASSERT_EQ(1u, completions.size());
+    EXPECT_EQ(IScreen::ClipboardPublicationResult::Succeeded, completions[0].m_result);
+    writer.synchronize();
+    ASSERT_TRUE(writer.open(0));
+    EXPECT_EQ("active desk", writer.get(IClipboard::kText));
+    writer.close();
+    EXPECT_TRUE(writer.empty());
 }

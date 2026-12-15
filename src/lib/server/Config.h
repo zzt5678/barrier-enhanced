@@ -355,10 +355,11 @@ public:
     direction (set through connect()) at position \c position.  Returns
     the empty string if there is no neighbor in that direction, otherwise
     saves the position on the neighbor in \c positionOut if it's not
-    \c NULL.
+    \c NULL. On success, \c fullEdge reports whether both sides of the
+    link span the entire edge, with no user-defined subinterval.
     */
     std::string getNeighbor(const std::string&, EDirection,
-                            float position, float* positionOut) const;
+                            float position, float* positionOut, bool* fullEdge = nullptr) const;
 
     //! Check for neighbor
     /*!

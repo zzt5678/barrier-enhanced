@@ -2455,6 +2455,88 @@ TEST(ClientProxyLifecycleTests, clientProxy16ClearsClipboardDirtyAfterAsyncSendC
     EXPECT_FALSE(proxy.testClipboardDirty(kClipboardClipboard));
 }
 
+TEST(ClientProxyLifecycleTests, finishedLargeCopyCannotClearNewerSnapshot)
+{
+    NiceMock<MockEventQueue> events;
+    IStreamEvents streams;
+    ClipboardEvents clipboards;
+    FileEvents files;
+    Event::Type next = Event::kLast;
+    setClientProxy16EventDefaults(events, streams, clipboards, files, next);
+    NiceMock<MockServer> server;
+    auto* stream = new NiceMock<MockStream>();
+    ON_CALL(*stream, getEventTarget()).WillByDefault(Return(stream));
+    ON_CALL(*stream, getBufferedOutputSize()).WillByDefault(Return(0));
+    std::atomic<int> queued{0};
+    ON_CALL(events, addEvent(_)).WillByDefault(Invoke([&](const Event& e) {
+        if (e.getType() == clipboards.clipboardSending()) ++queued;
+        Event::deleteData(e);
+    }));
+    ClientProxy1_6 proxy("client", stream, &server, &events);
+    auto large = makeLargeClipboard();
+    proxy.setClipboardDirty(kClipboardClipboard, true);
+    proxy.setClipboard(kClipboardClipboard, &large);
+    ASSERT_NE(nullptr, proxy.testClipboardSendThread());
+    ASSERT_TRUE(proxy.testClipboardSendThread()->wait(3.0));
+    const int first = queued.load();
+    ASSERT_GT(first, 3);
+    // The timer has not collected the completed sender yet.
+    Clipboard newer;
+    ASSERT_TRUE(newer.open(0));
+    newer.add(IClipboard::kText, "new copy after large item");
+    newer.close();
+    proxy.setClipboardDirty(kClipboardClipboard, true);
+    proxy.setClipboard(kClipboardClipboard, &newer);
+    EXPECT_EQ(first + 3, queued.load());
+    EXPECT_FALSE(proxy.testClipboardDirty(kClipboardClipboard));
+    proxy.testRunClipboardSendRetry();
+    EXPECT_EQ(first + 3, queued.load());
+}
+
+TEST(ClientProxyLifecycleTests, busySenderRetainsOnlyLatestReplacement)
+{
+    NiceMock<MockEventQueue> events;
+    IStreamEvents streams;
+    ClipboardEvents clipboards;
+    FileEvents files;
+    Event::Type next = Event::kLast;
+    setClientProxy16EventDefaults(events, streams, clipboards, files, next);
+    NiceMock<MockServer> server;
+    auto* stream = new NiceMock<MockStream>();
+    ON_CALL(*stream, getEventTarget()).WillByDefault(Return(stream));
+    std::atomic<bool> blocked{true}, entered{false};
+    ON_CALL(*stream, getBufferedOutputSize()).WillByDefault(Invoke([&]() -> size_t {
+        entered = true;
+        return blocked ? 64 * 1024 * 1024 : 0;
+    }));
+    std::atomic<int> queued{0};
+    ON_CALL(events, addEvent(_)).WillByDefault(Invoke([&](const Event& e) {
+        if (e.getType() == clipboards.clipboardSending()) ++queued;
+        Event::deleteData(e);
+    }));
+    ClientProxy1_6 proxy("client", stream, &server, &events);
+    auto large = makeLargeClipboard();
+    proxy.setClipboardDirty(kClipboardClipboard, true);
+    proxy.setClipboard(kClipboardClipboard, &large);
+    for (int i = 0; i < 500 && !entered; ++i) ARCH->sleep(.001);
+    EXPECT_TRUE(entered);
+    Clipboard newer;
+    newer.open(0);
+    newer.add(IClipboard::kText, "latest");
+    newer.close();
+    proxy.setClipboardDirty(kClipboardClipboard, true);
+    proxy.setClipboard(kClipboardClipboard, &newer);
+    blocked = false;
+    for (int i = 0; i < 500 && !proxy.cleanupClipboardSendThread(false); ++i) ARCH->sleep(.001);
+    ASSERT_TRUE(proxy.cleanupClipboardSendThread(false));
+    proxy.testRunClipboardSendRetry();
+    Clipboard received;
+    ASSERT_TRUE(proxy.getClipboard(kClipboardClipboard, &received));
+    EXPECT_TRUE(newer.marshall() == received.marshall());
+    EXPECT_FALSE(proxy.testClipboardDirty(kClipboardClipboard));
+    EXPECT_GE(queued.load(), 3);
+}
+
 TEST(ClientProxyLifecycleTests, otherSelectionDoesNotCancelPendingImage)
 {
     NiceMock<MockEventQueue> events;

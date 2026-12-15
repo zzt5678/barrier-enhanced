@@ -22,8 +22,9 @@ public:
     explicit WorkspaceDashboard(QWidget* settings, QWidget* parent = nullptr);
     void setDevices(const QVector<WorkspaceDevice>& devices, bool spatial = true,
                     const QString& layoutReason = QString());
-    void setConnectionState(const QString& status, bool running, bool canArrange);
+    void setConnectionState(const QString& status, bool running, bool canArrange, bool waiting = false);
     void setClipboardSharingState(const QString& state);
+    void setActivity(const QString& status, const QString& time = {}, bool warning = false);
     void retranslate();
 protected:
     void resizeEvent(QResizeEvent* event) override;
@@ -31,6 +32,7 @@ signals:
     void arrangeRequested();
     void sharingRequested();
     void transfersRequested();
+    void inboxRequested();
     void preferencesRequested();
 private:
     int illustrationSide() const;
@@ -38,6 +40,12 @@ private:
     void updateSharingLabels();
     QWidget* m_canvas = nullptr;
     QLabel* m_title = nullptr;
+    QLabel* m_online = nullptr;
+    QLabel* m_activity = nullptr;
+    QLabel* m_activityTitle = nullptr;
+    QLabel* m_activityTime = nullptr;
+    QPushButton* m_inbox = nullptr;
+    QPushButton* m_historyShortcut = nullptr;
     QLabel* m_status = nullptr;
     QLabel* m_sharingTitle = nullptr;
     QLabel* m_keyboardState = nullptr;
@@ -54,6 +62,7 @@ private:
     QStackedWidget* m_pages = nullptr;
     QString m_clipboardState;
     bool m_running = false;
+    bool m_waiting = false;
     bool m_canArrange = true;
     QVector<WorkspaceDevice> m_deviceData;
     bool m_spatial = true;

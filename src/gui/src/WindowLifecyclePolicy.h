@@ -10,6 +10,8 @@
 #pragma once
 
 #include <Qt>
+#include <QHostAddress>
+#include <QList>
 
 namespace WindowLifecyclePolicy {
 
@@ -24,5 +26,6 @@ bool shouldHideOnMinimize(Qt::WindowStates state, bool minimizeToTray,
                           bool trayAvailable);
 bool canCompleteExplicitQuit(bool serviceMode, bool stopAcknowledged);
 bool shouldRestartCore(bool expectedRunning, int exitCode);
+bool waitForLocalAddress(const QString& configured, const QList<QHostAddress>& local);
 
 } // namespace WindowLifecyclePolicy

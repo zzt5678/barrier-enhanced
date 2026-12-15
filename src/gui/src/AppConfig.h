@@ -124,6 +124,9 @@ class AppConfig: public QObject
 
         void saveSettings();
 
+signals:
+        void workflowEnabledChanged(bool enabled);
+
 protected:
         QSettings& settings();
         void setScreenName(const QString& s);

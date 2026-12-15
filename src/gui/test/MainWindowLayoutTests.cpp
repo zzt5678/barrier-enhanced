@@ -47,11 +47,18 @@ public:
     EnglishLocaleScope() { BarrierLocale::switchLanguage("en"); QApplication::processEvents(); }
     ~EnglishLocaleScope() { BarrierLocale::switchLanguage("en"); QApplication::processEvents(); }
 };
+class NetworkTestConfig : public AppConfig {
+public:
+    using AppConfig::AppConfig;
+    using AppConfig::setNetworkInterface;
+};
 class IdleTopologyWindow : public MainWindow {
 public:
     using MainWindow::MainWindow;
     using MainWindow::pollRuntimeTopology;
     using MainWindow::configuredTopologyFallback;
+    using MainWindow::barrierProcess;
+    using MainWindow::stopBarrier;
 };
 void prepareIdleTopologySettings(QSettings& settings) {
     settings.setValue("autoStart", false); settings.setValue("autoConfig", false);
@@ -75,6 +82,163 @@ bool dashboardContainsDevice(const MainWindow& window, const QString& name) {
         if (label->accessibleName() == name) return true;
     return false;
 }
+}
+
+TEST(NetworkRecoveryTests, WaitsWithoutLaunchingThenStartsOnceAndHonorsPause) {
+    ASSERT_EQ(QString("1"), qEnvironmentVariable("WEAVE_ISOLATED_UI_TEST"));
+    ASSERT_EQ(QCoreApplication::applicationDirPath(), qEnvironmentVariable("WEAVE_TEST_STUB_DIR"));
+    QTemporaryDir dir; QSettings settings(dir.filePath("wait.ini"), QSettings::IniFormat);
+    prepareIdleTopologySettings(settings);
+    settings.setValue("interface", "192.0.2.91");
+    settings.setValue("startedBefore", true);
+    settings.setValue("autoStart", true);
+    NetworkTestConfig config(&settings); IdleTopologyWindow window(settings, config);
+    window.m_pRadioInternalConfig->setChecked(true);
+    window.open();
+    auto* status = window.findChild<QLabel*>("workspaceStatus");
+    auto* keyboard = window.findChild<QLabel*>("keyboardSharingState");
+    auto* sharing = window.findChild<QPushButton*>("sharingButton");
+    ASSERT_TRUE(status && keyboard && sharing);
+    QFile launches(QDir::temp().filePath("weaves.launches"));
+    const auto originalSize = launches.size();
+    EXPECT_EQ(nullptr, window.barrierProcess());
+    EXPECT_TRUE(status->text().contains("192.0.2.91"));
+    EXPECT_FALSE(keyboard->text().contains("sharing enabled"));
+    EXPECT_EQ(QString("Pause sharing"), sharing->text());
+    const auto out = qEnvironmentVariable("WEAVE_LAYOUT_PREVIEW");
+    if (!out.isEmpty()) {
+        BarrierLocale::switchLanguage("zh-CN");
+        waitForGui(120);
+        window.pollRuntimeTopology();
+        EXPECT_TRUE(window.grab().save(out + "/waiting-address.png"));
+        BarrierLocale::switchLanguage("en");
+        QApplication::processEvents();
+    }
+    waitForGui(2300);
+    EXPECT_EQ(nullptr, window.barrierProcess());
+    EXPECT_TRUE(status->text().contains("192.0.2.91"));
+    sharing->click();
+    config.setNetworkInterface("127.0.0.1");
+    waitForGui(2300);
+    EXPECT_EQ(nullptr, window.barrierProcess());
+    EXPECT_EQ(MainWindow::barrierDisconnected, window.barrierState());
+    EXPECT_EQ(originalSize, launches.size());
+    EXPECT_FALSE(status->text().contains("192.0.2.91"));
+    config.setNetworkInterface("192.0.2.91");
+    sharing->click();
+    EXPECT_EQ(nullptr, window.barrierProcess());
+    config.setNetworkInterface("127.0.0.1");
+    waitForGui(2400);
+    ASSERT_NE(nullptr, window.barrierProcess());
+    EXPECT_EQ(MainWindow::barrierConnected, window.barrierState());
+    EXPECT_FALSE(status->text().contains("192.0.2.91"));
+    EXPECT_TRUE(keyboard->text().contains("sharing enabled"));
+    EXPECT_TRUE(window.barrierProcess()->arguments().contains("[127.0.0.1]:24800"));
+    const auto pid = window.barrierProcess()->processId();
+    waitForGui(2200);
+    ASSERT_NE(nullptr, window.barrierProcess());
+    EXPECT_EQ(pid, window.barrierProcess()->processId());
+    ASSERT_TRUE(launches.open(QIODevice::ReadOnly));
+    ASSERT_TRUE(launches.seek(originalSize));
+    EXPECT_EQ(1, launches.readAll().count('\n'));
+    window.stopBarrier();
+}
+
+TEST(NetworkRecoveryTests, ClientRetainsProcessButShowsReconnectUntilHandshake) {
+    ASSERT_EQ(QString("1"), qEnvironmentVariable("WEAVE_ISOLATED_UI_TEST"));
+    ASSERT_EQ(QCoreApplication::applicationDirPath(), qEnvironmentVariable("WEAVE_TEST_STUB_DIR"));
+    QTemporaryDir dir; QSettings settings(dir.filePath("client.ini"), QSettings::IniFormat);
+    prepareIdleTopologySettings(settings);
+    settings.setValue("groupServerChecked", false);
+    settings.setValue("groupClientChecked", true);
+    settings.setValue("serverHostname", "192.0.2.91");
+    settings.setValue("interface", "192.0.2.92");
+    AppConfig config(&settings); IdleTopologyWindow window(settings, config);
+    window.open();
+    waitForGui(300);
+    ASSERT_NE(nullptr, window.barrierProcess());
+    const auto pid = window.barrierProcess()->processId();
+    ASSERT_EQ(MainWindow::barrierConnected, window.barrierState());
+    auto* status = window.findChild<QLabel*>("workspaceStatus");
+    ASSERT_TRUE(status);
+    for (int i = 0; i < 20; ++i) {
+        window.appendLogRaw("NOTE: disconnected from server\n");
+        EXPECT_EQ(MainWindow::barrierConnecting, window.barrierState());
+        window.appendLogRaw("connected to server\n");
+        EXPECT_EQ(MainWindow::barrierConnected, window.barrierState());
+    }
+    window.appendLogRaw("[2026-12-15T12:00:00] NOTE: disconnected from server\n");
+    EXPECT_EQ(MainWindow::barrierConnecting, window.barrierState());
+    window.appendLogRaw("[2026-12-15T12:00:18] WARNING: failed to connect to server: Timed out\n");
+    window.pollRuntimeTopology();
+    EXPECT_TRUE(status->text().contains("192.0.2.91"));
+    EXPECT_TRUE(status->text().contains("Retrying"));
+    EXPECT_TRUE(BarrierLocale::switchLanguage("zh-CN"));
+    window.pollRuntimeTopology();
+    EXPECT_TRUE(status->text().contains(QString::fromUtf8("正在自动重连")));
+    EXPECT_TRUE(window.findChild<QLabel*>("keyboardSharingState")->text().contains(QString::fromUtf8("等待连接")));
+    const auto out = qEnvironmentVariable("WEAVE_LAYOUT_PREVIEW");
+    if (!out.isEmpty()) {
+        waitForGui(120);
+        EXPECT_TRUE(window.grab().save(out + "/reconnecting.png"));
+    }
+    EXPECT_TRUE(BarrierLocale::switchLanguage("en"));
+    window.appendLogRaw("connected to server\n");
+    EXPECT_EQ(MainWindow::barrierConnected, window.barrierState());
+    EXPECT_FALSE(status->text().contains("Retrying"));
+    ASSERT_NE(nullptr, window.barrierProcess());
+    EXPECT_EQ(pid, window.barrierProcess()->processId());
+    int pauseActions = 0;
+    QObject::connect(window.m_pActionStopBarrier, &QAction::triggered, [&]{ ++pauseActions; });
+    window.findChild<QPushButton*>("sharingButton")->click();
+    EXPECT_EQ(1, pauseActions);
+    window.appendLogRaw("NOTE: disconnected from server\n");
+    EXPECT_EQ(MainWindow::barrierDisconnected, window.barrierState());
+}
+
+TEST(NetworkRecoveryTests, ClipboardStallHasActionableStatusUntilRecoveryOrPause) {
+    ASSERT_EQ(QString("1"), qEnvironmentVariable("WEAVE_ISOLATED_UI_TEST"));
+    ASSERT_EQ(QCoreApplication::applicationDirPath(), qEnvironmentVariable("WEAVE_TEST_STUB_DIR"));
+    EnglishLocaleScope locale;
+    QTemporaryDir dir; QSettings settings(dir.filePath("clipboard-delay.ini"), QSettings::IniFormat);
+    prepareIdleTopologySettings(settings);
+    settings.setValue("groupServerChecked", false);
+    settings.setValue("groupClientChecked", true);
+    settings.setValue("serverHostname", "192.0.2.91");
+    AppConfig config(&settings); IdleTopologyWindow window(settings, config);
+    window.open(); waitForGui(300);
+    ASSERT_NE(nullptr, window.barrierProcess());
+    ASSERT_EQ(MainWindow::barrierConnected, window.barrierState());
+    auto* status = window.findChild<QLabel*>("latestLocalAction");
+    ASSERT_TRUE(status);
+    const auto normal = status->text();
+    window.appendLogRaw("weave clipboard client 1\n");
+    window.appendLogRaw("INFO: weave clipboard read stalled\n");
+    EXPECT_EQ(normal, status->text());
+    window.appendLogRaw("weave clipboard read stalled\n");
+    EXPECT_TRUE(status->property("warning").toBool());
+    EXPECT_TRUE(status->text().contains("Copy again"));
+    EXPECT_EQ(MainWindow::barrierConnected, window.barrierState());
+    ASSERT_TRUE(BarrierLocale::switchLanguage("zh-CN"));
+    window.pollRuntimeTopology();
+    EXPECT_TRUE(status->text().contains(QString::fromUtf8("重新复制")));
+    const auto out = qEnvironmentVariable("WEAVE_LAYOUT_PREVIEW");
+    if (!out.isEmpty()) {
+        waitForGui(120);
+        EXPECT_TRUE(window.grab().save(out + "/clipboard-stalled.png"));
+    }
+    ASSERT_TRUE(BarrierLocale::switchLanguage("en"));
+    window.appendLogRaw("weave clipboard read resumed\n");
+    EXPECT_EQ(normal, status->text());
+    EXPECT_FALSE(status->property("warning").toBool());
+    window.appendLogRaw("weave clipboard read stalled\nweave clipboard client 0\n");
+    EXPECT_EQ(normal, status->text());
+    window.appendLogRaw("weave clipboard client 1\nweave clipboard read stalled\n");
+    window.appendLogRaw("NOTE: disconnected from server\nconnected to server\n");
+    EXPECT_EQ(normal, status->text());
+    window.appendLogRaw("weave clipboard read stalled\n");
+    window.findChild<QPushButton*>("sharingButton")->click();
+    EXPECT_FALSE(status->property("warning").toBool());
 }
 
 TEST(IdleTopologyTests, HiddenPollingIsReducedButContinuesAndShowingRefreshesImmediately) {
@@ -169,7 +333,7 @@ TEST(ReceiptPresentationTests, MainAndHistoryTranslateOnlyInternalMessagesAndKee
     window.createTrayIcon(); // Do not call open(): it may start a configured core.
     auto* store = window.findChild<WorkflowStore*>(); ASSERT_NE(nullptr, store);
     ActionBus bus(*store); WorkflowHubDialog history(*store, bus);
-    const QString target = "macbook-air-" + QString(150, 'x') + " <b>user & label</b>";
+    const QString target = "travel-mac-" + QString(150, 'x') + " <b>user & label</b>";
     const QString rawDetail = "Remote clipboard prefetch started for 1 item(s). Target: " + target;
     store->recordReceipt("", "remote_clipboard", "Prefetching", rawDetail, false);
     auto* tabs = history.findChild<QTabWidget*>(); tabs->setCurrentIndex(2);
@@ -234,9 +398,9 @@ TEST(DeviceSharingLayoutTests, LocalHighlightPlatformsAndControlsFitBothLanguage
     const QString out = qEnvironmentVariable("WEAVE_LAYOUT_PREVIEW");
     for (const QString& language : {QString("en"), QString("zh-CN")}) {
         BarrierLocale::switchLanguage(language); QApplication::processEvents(); dashboard.retranslate();
-        dashboard.setDevices({{"zyt", {-1,0}, false, WorkspaceDeviceRole::Client, WorkspaceDeviceState::Connected, "windows"},
-            {"zyt-System-Product-Name", {0,0}, true, WorkspaceDeviceRole::Server, WorkspaceDeviceState::Connected, "ubuntu"},
-            {"macbook-air", {1,0}, false, WorkspaceDeviceRole::Client, WorkspaceDeviceState::Connected, "macos"}});
+        dashboard.setDevices({{"studio-pc", {-1,0}, false, WorkspaceDeviceRole::Client, WorkspaceDeviceState::Connected, "windows"},
+            {"studio-linux-workstation", {0,0}, true, WorkspaceDeviceRole::Server, WorkspaceDeviceState::Connected, "ubuntu"},
+            {"travel-mac", {1,0}, false, WorkspaceDeviceRole::Client, WorkspaceDeviceState::Connected, "macos"}});
         dashboard.setConnectionState(QApplication::translate("RuntimeTopologyAdapter", "Live device state"), true, true);
         dashboard.setClipboardSharingState(QString()); // Unknown is explicit; no synthetic backend success.
         for (int width : {620,1100}) {
@@ -277,9 +441,9 @@ TEST(RuntimeTopologyLayoutTests, SnapshotAdapterRendersThreeViewersAndHistorical
             snapshot.identity = {42,43,"fixture",1}; snapshot.run = 44; snapshot.sequence = 45;
             snapshot.updatedMillis = 1000; snapshot.localName = "alias";
             snapshot.localRole = viewer == 1 ? Role::Server : Role::Client; snapshot.ready = true;
-            snapshot.topology.viewerName = viewer == 0 ? "zyt" : viewer == 1 ? "zyt-System-Product-Name" : "macbook-air";
+            snapshot.topology.viewerName = viewer == 0 ? "studio-pc" : viewer == 1 ? "studio-linux-workstation" : "travel-mac";
             snapshot.topology.layout = Layout::Available;
-            snapshot.topology.nodes = {{"zyt",Role::Client,true,-1,0}, {"zyt-System-Product-Name",Role::Server,true,0,0}, {"macbook-air",Role::Client,false,1,0}};
+            snapshot.topology.nodes = {{"studio-pc",Role::Client,true,-1,0}, {"studio-linux-workstation",Role::Server,true,0,0}, {"travel-mac",Role::Client,false,1,0}};
             for (int state = 0; state < 3; ++state) {
                 if (state == 2) {
                     snapshot.topology.layout = Layout::Contradictory;
@@ -368,7 +532,7 @@ TEST(DialogPolishTests, ThreeViewerRoleLocalAndStaleFixturesKeepPhysicalOrder) {
     QFile style(":/res/styles/dark.qss"); ASSERT_TRUE(style.open(QIODevice::ReadOnly));
     WorkspaceDashboard view(new QWidget); view.setStyleSheet(QString::fromUtf8(style.readAll()));
     const QString output = qEnvironmentVariable("WEAVE_LAYOUT_PREVIEW");
-    const QStringList names{"zyt", "zyt-System-Product-Name", "macbook-air"};
+    const QStringList names{"studio-pc", "studio-linux-workstation", "travel-mac"};
     for (const QString& language : {QString("en"), QString("zh-CN")}) {
         BarrierLocale::switchLanguage(language); QApplication::processEvents(); view.retranslate();
         for (int local = 0; local < 3; ++local) {
@@ -382,7 +546,8 @@ TEST(DialogPolishTests, ThreeViewerRoleLocalAndStaleFixturesKeepPhysicalOrder) {
             const auto labels = view.findChildren<QLabel*>("deviceName");
             ASSERT_EQ(3, labels.size());
             for (int i = 0; i < 3; ++i) EXPECT_EQ(names[i], labels[i]->accessibleName());
-            EXPECT_EQ(QString("Server"), view.findChildren<QLabel*>("deviceRole")[1]->text());
+            EXPECT_EQ(language == "en" ? QString("Server") : QString::fromUtf8("服务端"),
+                      view.findChildren<QLabel*>("deviceRole")[1]->text());
             EXPECT_EQ(local != 1, view.findChild<QPushButton*>("arrangeButton")->isHidden());
             if (!output.isEmpty()) EXPECT_TRUE(view.grab().save(output + "/" + language + "-viewer-" + QString::number(local) + ".png"));
         }
@@ -576,6 +741,37 @@ TEST(DialogLanguageTests, PaletteNeverExecutesACommandHiddenByLiveTranslation) {
     QApplication::sendEvent(filter, &enter);
     EXPECT_EQ(1, opened);
     BarrierLocale::switchLanguage("en"); QApplication::processEvents();
+}
+
+TEST(DialogLanguageTests, ClipboardFocusIsOptInTranslatedAndPreservedWhenSharingIsPaused) {
+    ASSERT_EQ(QString("1"), qEnvironmentVariable("WEAVE_ISOLATED_UI_TEST"));
+    EnglishLocaleScope locale;
+    QTemporaryDir dir;
+    QSettings settings(dir.filePath("focus.ini"), QSettings::IniFormat);
+    ServerConfig config(&settings, 5, 3, "desk", nullptr);
+    EXPECT_FALSE(config.clipboardFollowFocus());
+    ServerConfigDialog dialog(nullptr, config, "desk");
+    dialog.show();
+    auto* focus = dialog.m_pCheckBoxClipboardFollowFocus;
+    ASSERT_TRUE(focus->isEnabled());
+    focus->setChecked(true);
+    dialog.m_pCheckBoxEnableClipboard->setChecked(false);
+    EXPECT_FALSE(focus->isEnabled());
+    EXPECT_TRUE(BarrierLocale::switchLanguage("zh-CN"));
+    QApplication::processEvents();
+    EXPECT_TRUE(focus->text().contains(QString::fromUtf8("当前操作设备")));
+    EXPECT_TRUE(focus->toolTip().contains("Linux"));
+    dialog.m_pCheckBoxEnableClipboard->setChecked(true);
+    EXPECT_TRUE(focus->isEnabled());
+    EXPECT_TRUE(focus->isChecked());
+    dialog.accept();
+    config.saveSettings();
+    ServerConfig restored(&settings, 5, 3, "desk", nullptr);
+    EXPECT_TRUE(restored.clipboardFollowFocus());
+    QString generated;
+    QTextStream out(&generated);
+    out << restored;
+    EXPECT_EQ(1, generated.count("\tclipboardFollowFocus = true\n"));
 }
 
 TEST(DialogLanguageTests, NormalizesSavedLocaleAndRetainsEditsAcrossLiveSwitches) {
@@ -790,4 +986,87 @@ TEST(MainWindowLayoutTests, SettingsReflowInsideViewportAndKeepActionsReachable)
     if (!out.isEmpty()) EXPECT_TRUE(window.grab().save(out + "/zh-CN-settings.png"));
     BarrierLocale::switchLanguage("en"); QApplication::processEvents();
     EXPECT_EQ(QString("Ready"), window.findChild<QLabel*>("m_pStatusLabel")->text());
+}
+
+TEST(DeviceSharingLayoutTests, FourConfiguredDevicesReflectOnlyFreshOnlinePeers)
+{
+    ASSERT_EQ(QString("1"),qEnvironmentVariable("WEAVE_ISOLATED_UI_TEST"));
+    EnglishLocaleScope locale;
+    QFile style(":/res/styles/dark.qss"); ASSERT_TRUE(style.open(QIODevice::ReadOnly));
+    WorkspaceDashboard view(new QWidget);
+    view.setStyleSheet(QString::fromUtf8(style.readAll()));
+    const auto out=qEnvironmentVariable("WEAVE_LAYOUT_PREVIEW");
+    BarrierLocale::switchLanguage("zh-CN");view.retranslate();
+    for (int local: {2,3}) {
+        view.setDevices({{"studio-pc",{-2,0},false,WorkspaceDeviceRole::Client,WorkspaceDeviceState::Disconnected,"windows"},
+            {"travel-mac",{-1,0},false,WorkspaceDeviceRole::Client,WorkspaceDeviceState::Disconnected,"macos"},
+            {"desk-mac",{0,0},local==2,WorkspaceDeviceRole::Server,WorkspaceDeviceState::Connected,"macos"},
+            {"studio-linux-workstation",{1,0},local==3,WorkspaceDeviceRole::Client,WorkspaceDeviceState::Connected,"ubuntu"}});
+        view.setConnectionState(QString::fromUtf8("实时设备状态"),true,false);
+        view.setClipboardSharingState(local==2?QString::fromUtf8("跟随键鼠焦点 · 1 台设备不共享"):QString::fromUtf8("跟随键鼠焦点"));
+        ASSERT_EQ(QString::fromUtf8("2 / 4 台在线"),view.findChild<QLabel*>("onlineCount")->text());
+        ASSERT_EQ(1,view.findChildren<QLabel*>("thisDevice").size());
+        int clicked=0;
+        const auto connection=QObject::connect(&view,&WorkspaceDashboard::inboxRequested,[&]{++clicked;});
+        view.findChild<QPushButton*>("openInboxButton")->click();EXPECT_EQ(1,clicked);QObject::disconnect(connection);
+        for(int w : {560,760,1040}) {
+            view.resize(w,w==760?646:760);view.show();waitForGui(120);
+            auto* home=view.findChild<QWidget*>("workspaceHome");
+            EXPECT_LE(home->width(),home->parentWidget()->width()) << w;
+            auto* inbox=view.findChild<QPushButton*>("openInboxButton");
+            EXPECT_LT(inbox->mapTo(&view,inbox->rect().bottomRight()).y(),view.height()) << w;
+            for (auto* card : view.findChildren<QWidget*>("deviceCard")) {
+                for (auto* part : card->findChildren<QLabel*>()) {
+                    if (part->isVisible()) EXPECT_TRUE(card->rect().contains(QRect(part->mapTo(card,{}),part->size()))) << w << " " << part->objectName().toStdString();
+                }
+            }
+            if (!out.isEmpty()) EXPECT_TRUE(view.grab().save(out+QString("/desk-%1-%2.png").arg(local).arg(w)));
+        }
+    }
+}
+
+#include <QClipboard>
+TEST(HistoryDesktopTests, CaptureCopyAndPreviewStayOnIsolatedDisplay)
+{
+    ASSERT_EQ(QString("1"), qEnvironmentVariable("WEAVE_ISOLATED_UI_TEST"));
+    ASSERT_EQ(QCoreApplication::applicationDirPath(), qEnvironmentVariable("WEAVE_TEST_STUB_DIR"));
+    ASSERT_TRUE(qEnvironmentVariable("HOME").startsWith("/tmp/weave-layout-test."));
+    ASSERT_EQ(QString("xcb"), QGuiApplication::platformName());
+    QTemporaryDir dir; QSettings settings(dir.filePath("history.ini"),QSettings::IniFormat);
+    settings.setValue("workflowEnabled",true);
+    AppConfig config(&settings);
+    WorkflowStore store(config);
+    ActionBus bus(store);
+    EnglishLocaleScope language;
+    BarrierLocale::switchLanguage("zh-CN");
+    store.attachClipboard(QApplication::clipboard());
+    WorkflowHubDialog dialog(store,bus);
+    QFile style(":/res/styles/dark.qss"); ASSERT_TRUE(style.open(QIODevice::ReadOnly));
+    dialog.setStyleSheet(QString::fromUtf8(style.readAll()));
+    dialog.resize(900,620);
+    dialog.show();
+    auto* board=QApplication::clipboard();
+    const auto code=QString::fromUtf8("  def greet(name):\n      print(\"你好 👋\", name)\n  ");
+    board->setText(code); waitForGui(140);
+    board->setText(QString::fromUtf8("会议记录 · 自动保存测试"));waitForGui(140);
+    ASSERT_GE(store.history().size(),2);
+    auto* list=dialog.findChild<QListWidget*>("historyItems");
+    list->setCurrentRow(1);waitForGui(140);
+    auto* detail=dialog.findChild<QTextBrowser*>();
+    ASSERT_TRUE(detail->toPlainText().contains(QString::fromUtf8("你好 👋")));
+    const auto out=qEnvironmentVariable("WEAVE_LAYOUT_PREVIEW");
+    if(!out.isEmpty()) EXPECT_TRUE(dialog.grab().save(out+"/desktop-history.png"));
+    dialog.findChild<QPushButton*>("historyCopy")->click();
+    waitForGui(80);
+    EXPECT_EQ(code,board->text());
+    const auto historyId = store.history().first().id;
+    QFile damaged(store.payloadPath(historyId));
+    ASSERT_TRUE(damaged.open(QIODevice::ReadWrite));
+    ASSERT_EQ(1, damaged.write("!", 1));
+    damaged.close();
+    QString error;
+    EXPECT_FALSE(bus.execute("copy_again", historyId, &dialog, &error));
+    EXPECT_FALSE(error.isEmpty());
+    EXPECT_EQ(code, board->text());
+    board->clear();
 }

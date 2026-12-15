@@ -1205,3 +1205,66 @@ TEST_F(OSXScreenCursorTests, nullAndDisabledTapEventsAreSafeWithoutShowingCursor
     EXPECT_TRUE(OSXScreenCursorTestAccess::hidden(screen));
     EXPECT_EQ(0, showCalls);
 }
+
+TEST_F(OSXScreenCursorTests, mixedTimestampAfterParkingPreservesResidual)
+{
+    // Model a hardware sample timestamped just before parking, coalesced by
+    // WindowServer with an absolute warp before its tap callback is delivered.
+    // This is a synthetic ordering case, not a trace of a user's pointer.
+    for (bool ns : {false,true}) {
+        CursorMotionQueue events;
+        CursorOwnershipScreen screen(&events);
+        seedPointer(screen, CGPointMake(2559, 674), ns);
+        const auto when = pointerTimestamp(ns);
+        ASSERT_TRUE(screen.leave());
+        auto ev = pointerFixture(CGPointMake(1280,720), -1271, 46, ns);
+        CGEventSetTimestamp(ev, when);
+        OSXScreenCursorTestAccess::primaryEvent(screen, kCGEventMouseMoved, ev);
+        CFRelease(ev);
+        deliverPointer(screen, CGPointMake(1280,720), 5, -2, ns);
+        EXPECT_EQ((std::vector<std::pair<SInt32, SInt32>>{{8, 0}, {5, -2}}), events.remote);
+    }
+}
+TEST_F(OSXScreenCursorTests, staleNearEdgeReverseMotionMustRemainIntact)
+{
+    for (bool ns : {false,true}) {
+        CursorMotionQueue events;
+        CursorOwnershipScreen screen(&events);
+        seedPointer(screen, CGPointMake(2559,674),ns);
+        auto ev = pointerFixture(CGPointMake(2534,673), -25, -1, ns);
+        modelPointer = CGPointMake(2534,673);
+        ASSERT_TRUE(screen.leave());
+        OSXScreenCursorTestAccess::primaryEvent(screen, kCGEventMouseMoved, ev);
+        CFRelease(ev);
+        deliverPointer(screen, CGPointMake(1280,720), -1251, 47, ns);
+        EXPECT_EQ((std::vector<std::pair<SInt32, SInt32>>{{-25, -1}, {3, 0}}), events.remote);
+    }
+}
+TEST_F(OSXScreenCursorTests, mixedTimestampPreservesDeliberateReverse)
+{
+    CursorMotionQueue events;
+    CursorOwnershipScreen screen(&events);
+    seedPointer(screen, CGPointMake(2559,674),false);
+    const auto when=pointerTimestamp(false);
+    ASSERT_TRUE(screen.leave());
+    auto ev=pointerFixture(CGPointMake(1280,720),-1304,45,false);
+    CGEventSetTimestamp(ev,when);
+    OSXScreenCursorTestAccess::primaryEvent(screen,kCGEventMouseMoved,ev);
+    CFRelease(ev);
+    deliverPointer(screen,CGPointMake(1280,720),5,-2,false);
+    EXPECT_EQ((std::vector<std::pair<SInt32,SInt32>>{{-25,-1},{5,-2}}),events.remote);
+}
+TEST_F(OSXScreenCursorTests, ordinaryQueuedInputNeverConsumesFutureParking)
+{
+    CursorMotionQueue events;
+    CursorOwnershipScreen screen(&events);
+    seedPointer(screen, CGPointMake(2559,674),false);
+    const auto when=pointerTimestamp(false);
+    ASSERT_TRUE(screen.leave());
+    auto ev=pointerFixture(CGPointMake(1280,720),-24,0,false);
+    CGEventSetTimestamp(ev,when);
+    OSXScreenCursorTestAccess::primaryEvent(screen,kCGEventMouseMoved,ev);
+    CFRelease(ev);
+    deliverPointer(screen,CGPointMake(1280,720),-1274,44,false);
+    EXPECT_EQ((std::vector<std::pair<SInt32,SInt32>>{{-24,0},{5,-2}}),events.remote);
+}

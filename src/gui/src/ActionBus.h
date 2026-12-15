@@ -50,6 +50,7 @@ public:
 #endif
 
 signals:
+    void inboxProgress(qint64 bytes, int entries);
     void inboxSaveFinished(const QString& contextId, bool success, const QString& detail);
     void notificationRequested(const QString& title, const QString& body);
 

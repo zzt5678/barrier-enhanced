@@ -260,6 +260,10 @@ public:
     virtual void        getCursorPos(SInt32& x, SInt32& y) const = 0;
     virtual bool        adjustPointToVisibleAreaNearAnchor(
                             SInt32, SInt32, SInt32&, SInt32&) { return false; }
+    // Cached bounds of the output under the cursor, in native pointer units.
+    // Edge mapping must never query an OS display server on the input path.
+    virtual bool        getVisibleAreaAt(SInt32, SInt32, SInt32&, SInt32&,
+                            SInt32&, SInt32&) const { return false; }
 
     // IPrimaryScreen overrides
     virtual void        reconfigure(UInt32 activeSides) = 0;

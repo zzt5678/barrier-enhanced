@@ -63,6 +63,9 @@
 #include <cstdlib>
 #include <cstdio>
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <set>
 #include <memory>
 #include <sstream>
 #include <fstream>
@@ -108,15 +111,39 @@ std::vector<barrier::fs::path> utf8PathsToFsPaths(const std::vector<std::string>
     return result;
 }
 
-float clampUnitFraction(float value)
+struct PixelSpan {
+    SInt32 origin;
+    SInt32 length;
+
+    std::int64_t offset(SInt32 pixel) const
+    {
+        return std::clamp<std::int64_t>(std::int64_t(pixel) - origin, 0, length - 1);
+    }
+
+    // Configured subintervals are half-open. Even a diagonal overshoot
+    // belongs to the last pixel, never to the excluded endpoint 1.0.
+    float fraction(SInt32 pixel) const
+    {
+        if (length <= 0) return 0.0f;
+        return (std::min)(static_cast<float>((offset(pixel) + 0.5) / length),
+                          std::nextafter(1.0f, 0.0f));
+    }
+
+    // Map inclusive pixel endpoints, including negative desktop origins.
+    // A 64-bit numerator avoids drift or overflow on wide virtual desktops.
+    SInt32 project(SInt32 pixel, PixelSpan target) const
+    {
+        if (length <= 1 || target.length <= 1) return target.origin;
+        const auto last = length - 1;
+        return static_cast<SInt32>(target.origin +
+            (offset(pixel) * (target.length - 1) + last / 2) / last);
+    }
+};
+
+bool oppositeEdges(EDirection a, EDirection b)
 {
-    if (value < 0.0f) {
-        return 0.0f;
-    }
-    if (value > 1.0f) {
-        return 1.0f;
-    }
-    return value;
+    return (a == kLeft && b == kRight) || (a == kRight && b == kLeft) ||
+           (a == kTop && b == kBottom) || (a == kBottom && b == kTop);
 }
 
 bool clampToClientShape(BaseClientProxy* client, SInt32& x, SInt32& y)
@@ -644,6 +671,14 @@ Server::setConfig(const Config& config)
 
 	// cut over
 	processOptions();
+    // Report the applied local policy, not a pending edit of the config file.
+    unsigned excluded = 0;
+    for (auto screen = m_config->begin(); screen != m_config->end(); ++screen) {
+        if (!m_config->isClipboardSharingEnabled(*screen)) ++excluded;
+    }
+    LOG((CLOG_PRINT "weave clipboard focus %d", m_clipboardFollowFocus ? 1 : 0));
+    LOG((CLOG_PRINT "weave clipboard server %d %u",
+         m_enableClipboard && clipboardAllowed(m_primaryClient) ? 1 : 0, excluded));
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
         if (!m_config->isClipboardSharingEnabled(m_clipboards[id].m_clipboardOwner)) {
             // Revoke queued file completions from an owner that just opted out.
@@ -790,6 +825,7 @@ Server::finishAdoptingClient(BaseClientProxy* client, bool replaceActive,
 	}
 	if (replaceActive) {
 		m_active = client;
+		m_remoteBounds.read(client);
 	}
 	if (replaceActiveSaver) {
 		m_activeSaver = client;
@@ -1573,6 +1609,7 @@ Server::switchScreen(BaseClientProxy* dst,
 
 		// cut over
 		m_active = dst;
+		if (dst != m_primaryClient) m_remoteBounds.read(dst);
 
 		if (m_inputHandoffCommitReady) {
 			m_seqNum = m_inputHandoffSeqNum;
@@ -2620,6 +2657,10 @@ Server::replayClipboardsToActive()
         ClipboardInfo& clipboard = m_clipboards[id];
         if (m_config != NULL &&
             !m_config->isClipboardSharingEnabled(clipboard.m_clipboardOwner)) continue;
+        // While the outgoing copy is being prepared, its old payload
+        // must not replace the clipboard on the newly active screen.
+        if (m_clipboardFollowFocus &&
+            (id != kClipboardClipboard || clipboard.m_pendingClipboardFetch)) continue;
         if (clipboard.m_clipboardOwner == activeName) {
             LOG((CLOG_DEBUG "not replaying clipboard %d to its current owner \"%s\"",
                  id, activeName.c_str()));
@@ -2708,6 +2749,12 @@ Server::jumpToScreen(BaseClientProxy* newScreen)
 	}
 }
 
+void
+Server::RemoteBounds::read(BaseClientProxy* client)
+{
+	client->getShape(x, y, w, h);
+}
+
 float
 Server::mapToFraction(BaseClientProxy* client,
 				EDirection dir, SInt32 x, SInt32 y) const
@@ -2717,13 +2764,11 @@ Server::mapToFraction(BaseClientProxy* client,
 	switch (dir) {
 	case kLeft:
 	case kRight:
-		return clampUnitFraction(static_cast<float>(y - sy + 0.5f) /
-			static_cast<float>(sh));
+		return PixelSpan{sy, sh}.fraction(y);
 
 	case kTop:
 	case kBottom:
-		return clampUnitFraction(static_cast<float>(x - sx + 0.5f) /
-			static_cast<float>(sw));
+		return PixelSpan{sx, sw}.fraction(x);
 
 	case kNoDirection:
 		assert(0 && "bad direction");
@@ -2777,7 +2822,7 @@ Server::hasAnyNeighbor(BaseClientProxy* client, EDirection dir) const
 
 BaseClientProxy*
 Server::getNeighbor(BaseClientProxy* src,
-				EDirection dir, SInt32& x, SInt32& y) const
+				EDirection dir, SInt32& x, SInt32& y, bool* fullEdge) const
 {
 	// note -- must be locked on entry
 
@@ -2793,8 +2838,12 @@ Server::getNeighbor(BaseClientProxy* src,
 
 	// search for the closest neighbor that exists in direction dir
 	float tTmp;
+	bool whole = true;
+	std::set<std::string> skipped;
 	for (;;) {
-        std::string dstName(m_config->getNeighbor(srcName, dir, t, &tTmp));
+		bool fullLink = false;
+		std::string dstName(m_config->getNeighbor(srcName, dir, t, &tTmp, &fullLink));
+		whole = whole && fullLink;
 
 		// if nothing in that direction then return NULL. if the
 		// destination is the source then we can make no more
@@ -2813,11 +2862,42 @@ Server::getNeighbor(BaseClientProxy* src,
 				return NULL;
 			}
 			LOG((CLOG_DEBUG2 "\"%s\" is on %s of \"%s\" at %f", dstName.c_str(), Config::dirName(dir), srcName.c_str(), t));
-			mapToPixel(index->second, dir, tTmp, x, y);
-			return index->second;
+			if (fullEdge) *fullEdge = whole;
+			auto* dst = index->second;
+			if (!whole) {
+				// Keep configured split edges in virtual desktop coordinates.
+				mapToPixel(dst, dir, tTmp, x, y);
+				return dst;
+			}
+			const bool vertical = dir == kLeft || dir == kRight;
+			const bool returning = dst == m_primaryClient && m_primaryReturnFullEdge &&
+				m_primaryReturnAnchorActive && oppositeEdges(dir, m_primaryReturnAnchorDir) &&
+				getName(src) == m_primaryReturnAnchorClientName;
+			const auto span = [&](BaseClientProxy* client, bool useOutput, SInt32 px, SInt32 py) {
+				SInt32 ox, oy, width, height;
+				client->getShape(ox, oy, width, height);
+				if (useOutput && width > 0 && height > 0 && m_screen && m_screen->getPlatformScreen()) {
+					// onMouseMovePrimary adds a jump-zone offset past the edge.
+					// Look up the last visible pixel, not the off-screen probe.
+					px = std::clamp(px, ox, ox + width - 1);
+					py = std::clamp(py, oy, oy + height - 1);
+					m_screen->getPlatformScreen()->getVisibleAreaAt(px, py, ox, oy, width, height);
+				}
+				return vertical ? PixelSpan{oy, height} : PixelSpan{ox, width};
+			};
+			const auto from = span(src, src == m_primaryClient, x, y);
+			const auto to = span(dst, returning, m_primaryReturnAnchorX, m_primaryReturnAnchorY);
+			SInt32& pixel = vertical ? y : x;
+			const auto anchor = vertical ? m_primaryReturnAnchorY : m_primaryReturnAnchorX;
+			// Downsampling loses information. Restore the exact exit pixel only
+			// when returning along the matching link at the same projected row.
+			pixel = returning && to.project(anchor, from) == pixel ?
+				anchor : from.project(pixel, to);
+			return dst;
 		}
 
 		// skip over unconnected screen
+		if (!skipped.insert(dstName).second) return nullptr;
 		LOG((CLOG_DEBUG2 "ignored \"%s\" on %s of \"%s\"", dstName.c_str(), Config::dirName(dir), srcName.c_str()));
 		srcName = dstName;
 
@@ -2928,6 +3008,7 @@ Server::mapToNeighbor(BaseClientProxy* src,
 	// that doesn't have a neighbor (i.e. an asymmetrical side) then we
 	// don't need to move inwards because that side can't provoke a jump.
 	avoidJumpZone(dst, srcSide, x, y);
+	clampToClientShape(dst, x, y);
 
 	return dst;
 }
@@ -2990,6 +3071,7 @@ void
 Server::rememberPrimaryReturnAnchor(BaseClientProxy* dst, SInt32 x, SInt32 y,
 									 EDirection dir)
 {
+	m_primaryReturnFullEdge = false;
 	if (dst == NULL) {
 		m_primaryReturnAnchorActive = false;
 		m_primaryReturnAnchorClientName.clear();
@@ -3002,8 +3084,13 @@ Server::rememberPrimaryReturnAnchor(BaseClientProxy* dst, SInt32 x, SInt32 y,
 	m_primaryReturnAnchorDir = dir;
 	m_primaryReturnAnchorX = x;
 	m_primaryReturnAnchorY = y;
+	if (dir != kNoDirection && m_primaryClient && m_config) {
+		bool whole = false;
+		m_primaryReturnFullEdge =
+			getNeighbor(m_primaryClient, dir, x, y, &whole) == dst && whole;
+	}
 	LOG((CLOG_INFO "remembered primary return anchor for \"%s\" at %d,%d",
-		m_primaryReturnAnchorClientName.c_str(), x, y));
+		m_primaryReturnAnchorClientName.c_str(), m_primaryReturnAnchorX, m_primaryReturnAnchorY));
 }
 
 void
@@ -3539,6 +3626,7 @@ Server::processOptions()
 	m_switchNeedsControl = false;	// lines, the 'reload config' option
 	m_switchNeedsAlt = false;		// doesn't work correct.
 	m_enableClipboard = true;
+	m_clipboardFollowFocus = false;
 	m_localShortcutMode = false;
 	m_lowLatencyMode = false;
 	m_nestedRemoteMode = false;
@@ -3574,6 +3662,9 @@ Server::processOptions()
 			}
 			else if (id == kOptionRelativeMouseMoves) {
 				newRelativeMoves = (value != 0);
+			}
+			else if (id == kOptionClipboardFollowFocus) {
+				m_clipboardFollowFocus = value != 0;
 			}
 			else if (id == kOptionClipboardSharing) {
 				m_enableClipboard = (value != 0);
@@ -3655,9 +3746,16 @@ Server::handleShapeChanged(const Event&, void* vclient)
 
 	// update jump coordinate
 	SInt32 x, y;
-	if (client == m_active) {
+	if (client == m_active && client != m_primaryClient) {
 		x = m_x;
 		y = m_y;
+		const auto old = m_remoteBounds;
+		m_remoteBounds.read(client);
+		const auto& current = m_remoteBounds;
+		if (old.w >= kMinUsableScreenDimension && old.h >= kMinUsableScreenDimension) {
+			x = PixelSpan{old.x, old.w}.project(x, {current.x, current.w});
+			y = PixelSpan{old.y, old.h}.project(y, {current.y, current.h});
+		}
 	}
 	else {
 		client->getCursorPos(x, y);
@@ -3684,16 +3782,12 @@ Server::handleShapeChanged(const Event&, void* vclient)
 		}
 	}
 
-	// handle resolution change to primary screen
-	if (client == m_primaryClient) {
-		if (client == m_active) {
-			onMouseMovePrimary(m_x, m_y);
-		}
-		else {
-			LOG((CLOG_WARN "returning to primary after primary screen shape changed while \"%s\" was active",
-				getName(m_active).c_str()));
-			recoverToPrimaryFromActive("primary screen shape changed");
-		}
+	// The OS placed the local cursor during a resize. A display notification
+	// is not a user's attempt to leave at the newly positioned edge.
+	if (client == m_primaryClient && client != m_active) {
+		LOG((CLOG_WARN "returning to primary after primary screen shape changed while \"%s\" was active",
+			getName(m_active).c_str()));
+		recoverToPrimaryFromActive("primary screen shape changed");
 	}
 }
 
@@ -3712,10 +3806,15 @@ Server::handleClipboardGrabbed(const Event& event, void* vclient)
 	const IScreen::ClipboardInfo* info =
 		static_cast<const IScreen::ClipboardInfo*>(event.getData());
 
-	// ignore grab if sequence number is old.  always allow primary
-	// screen to grab.
+	if (!info || info->m_id >= kClipboardEnd) return;
+	if (m_clipboardFollowFocus && (info->m_id != kClipboardClipboard ||
+		(grabber != m_primaryClient && grabber != m_active))) {
+		// Ownership is announced while a screen is active. Its actual
+		// data may follow after leave, once the provider has responded.
+		return;
+	}
 	ClipboardInfo& clipboard = m_clipboards[info->m_id];
-	if (grabber != m_primaryClient &&
+	if ((grabber != m_primaryClient || m_clipboardFollowFocus) &&
 		info->m_sequenceNumber < clipboard.m_clipboardSeqNum) {
 		LOG((CLOG_INFO "ignored screen \"%s\" grab of clipboard %d", getName(grabber).c_str(), info->m_id));
 		return;
@@ -4224,8 +4323,12 @@ Server::onClipboardChanged(BaseClientProxy* sender,
 					ClipboardID id, UInt32 seqNum,
 					const Clipboard* snapshot)
 {
-	if (!clipboardAllowed(sender)) return false;
+	if (!clipboardAllowed(sender) || id >= kClipboardEnd) return false;
 	ClipboardInfo& clipboard = m_clipboards[id];
+	if (m_clipboardFollowFocus && (id != kClipboardClipboard ||
+		(sender != m_primaryClient && sender != m_active && !clipboard.m_pendingClipboardFetch))) {
+		return false;
+	}
 
 	// ignore update if sequence number is old
 	if (seqNum < clipboard.m_clipboardSeqNum) {

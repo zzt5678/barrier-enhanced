@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "platform/OSXClipboard.h"
+#include "platform/OSXClipboardHTMLConverter.h"
 #include "barrier/Clipboard.h"
 #include "test/global/gtest.h"
 #include "lodepng.h"
@@ -207,4 +208,46 @@ TEST(OSXClipboardTests, privatePasteboardRoundTripsTextAndPngRepeatedly)
     }
     ASSERT_TRUE(clipboard.empty());
     clipboard.close();
+}
+
+TEST(OSXClipboardTests, privateBoardPreservesMultilingualCodeAndNormalizesCrLfOnce)
+{
+    OSXClipboard board(kPasteboardUniqueName);
+    ASSERT_TRUE(board.open(0));
+    ASSERT_TRUE(board.empty());
+    board.add(IClipboard::kText, u8"  中文 🧑‍💻\r\n\t\"αβ\"\n\n尾行  ");
+    EXPECT_EQ(u8"  中文 🧑‍💻\n\t\"αβ\"\n\n尾行  ",board.get(IClipboard::kText));
+    ASSERT_TRUE(board.empty());
+    board.close();
+}
+
+#include "barrier/RemoteFileClipboard.h"
+
+TEST(OSXClipboardTests, privateBoardRoundTripsMultiFileUnicodeSelection)
+{
+    OSXClipboard board(kPasteboardUniqueName);
+    ASSERT_TRUE(board.open(0));
+    ASSERT_TRUE(board.empty());
+    RemoteFileClipboard::Data paths;
+    paths.mode=RemoteFileClipboard::Mode::MaterializedPaths;
+    paths.sessionId=RemoteFileClipboard::createSessionId();
+    paths.paths={barrier::fs::u8path(u8"/tmp/中文 #1.png"),barrier::fs::u8path(u8"/tmp/文件 100%.png")};
+    board.add(IClipboard::kFileList,RemoteFileClipboard::serialize(paths));
+    ASSERT_TRUE(board.has(IClipboard::kFileList));
+    RemoteFileClipboard::Data result;
+    ASSERT_TRUE(RemoteFileClipboard::parseLocalClipboard(board.get(IClipboard::kFileList),result));
+    EXPECT_EQ(paths.paths,result.paths);
+    ASSERT_TRUE(board.empty());
+    board.close();
+}
+
+TEST(OSXClipboardTests, privateHtmlReadsBomMarkedUnicodeWithoutLocaleTruncation)
+{
+    OSXClipboardHTMLConverter converter;
+    const std::string utf8 = u8"<b>文字👩‍💻</b>";
+    EXPECT_EQ(utf8, converter.fromIClipboard(utf8));
+    EXPECT_EQ(utf8, converter.toIClipboard(utf8));
+    EXPECT_EQ(u8"文", converter.toIClipboard("\xff\xfe\x87\x65"));
+    EXPECT_EQ(u8"文", converter.toIClipboard("\xfe\xff\x65\x87"));
+    EXPECT_TRUE(converter.toIClipboard("\xff\xfe\x87").empty());
 }

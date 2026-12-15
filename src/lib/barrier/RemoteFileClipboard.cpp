@@ -869,7 +869,10 @@ bool stripImageFileTransferMetadata(Clipboard& clipboard)
         }
     }
 
-    if (!hasImagePayload || !hasFileList || !allPathsLookLikeImages(fileList)) {
+    // A native thumbnail can represent at most one image. Treat a selection of
+    // multiple images as files even when the provider also exposes a preview.
+    if (!hasImagePayload || !hasFileList || fileList.paths.size() != 1 ||
+        !allPathsLookLikeImages(fileList)) {
         return false;
     }
 

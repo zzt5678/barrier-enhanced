@@ -105,6 +105,7 @@ namespace {
 constexpr int kRestartBaseDelayMs = 500;
 constexpr int kRestartMaxDelayMs = 3000;
 constexpr int kRestartStabilityWindowMs = 10000;
+constexpr int kAddressCheckMs = 2000;
 constexpr int kServiceStopAckTimeoutMs = 25000;
 #if defined(Q_OS_WIN)
 // ServerApp's USR_CONFIG_NAME is not exposed without also importing the core
@@ -276,6 +277,12 @@ MainWindow::MainWindow(QSettings& settings, AppConfig& appConfig) :
     m_pWorkflowStore = new WorkflowStore(appConfig, this);
     m_pWorkflowStore->attachClipboard(QApplication::clipboard());
     m_pActionBus = new ActionBus(*m_pWorkflowStore, this);
+    connect(m_workspaceDashboard, &WorkspaceDashboard::inboxRequested, this, [this] {
+        const QString dir = m_pWorkflowStore->inboxDir();
+        if (!QDir().mkpath(dir) || !QDesktopServices::openUrl(QUrl::fromLocalFile(dir))) {
+            QMessageBox::warning(this, tr("Open inbox"), tr("Cannot open this folder.\n%1").arg(dir));
+        }
+    });
 
     m_pActionWorkflowHub = new QAction(this);
     m_pActionWorkflowHub->setShortcut(QKeySequence(Qt::CTRL + Qt::Key_H));
@@ -488,6 +495,10 @@ void MainWindow::retranslateDashboard()
 
 void MainWindow::updateDashboardLayout(int viewportWidth)
 {
+    // The sidebar and vertical scroll bar already consume part of the window.
+    // Keep the inner settings cards inside the remaining viewport on Linux.
+    const int inset = viewportWidth < 450 ? 6 : 18;
+    gridLayout_dashboard->setContentsMargins(inset, 18, inset, 18);
     const bool singleColumn = viewportWidth < 760;
     if (singleColumn == m_DashboardSingleColumn) {
         return;
@@ -725,6 +736,34 @@ void MainWindow::appendLogRaw(const QString& text)
 
 void MainWindow::updateFromLogLine(const QString &line)
 {
+    if (barrierProcess() && m_ExpectedRunningState == kStarted) {
+        if (line == QLatin1String("weave clipboard focus 1") ||
+            line == QLatin1String("weave clipboard focus 0")) {
+            m_clipboardFollowFocus = line.endsWith(QLatin1Char('1'));
+            updateWorkspaceDashboard();
+            return;
+        }
+        if (line == QLatin1String("weave clipboard read stalled") ||
+            line == QLatin1String("weave clipboard read resumed")) {
+            m_clipboardReadStalled = line.endsWith(QLatin1String("stalled")) &&
+                m_effectiveClipboard != 0 && !m_clientRetrying;
+            updateWorkspaceDashboard();
+            return;
+        }
+        static const QRegularExpression policy(
+            QStringLiteral("^weave clipboard (client|server) ([01])(?: ([0-9]{1,5}))?$"));
+        const auto match = policy.match(line);
+        if (match.hasMatch()) {
+            const bool client = match.captured(1) == "client";
+            if (client == (barrierProcess()->program() == appPath(appConfig().barriercName()))) {
+                m_effectiveClipboard = match.captured(2).toInt();
+                if (!m_effectiveClipboard) m_clipboardReadStalled = false;
+                m_excludedDevices = client ? 0 : match.captured(3).toInt();
+                updateWorkspaceDashboard();
+            }
+            return;
+        }
+    }
     // TODO: this code makes Andrew cry
     checkConnected(line);
     checkFingerprint(line);
@@ -780,10 +819,32 @@ void MainWindow::flushPendingProcessLogs()
 void MainWindow::checkConnected(const QString& line)
 {
     // TODO: implement ipc connection state messages to replace this hack.
+    if (appConfig().processMode() == Desktop &&
+        (m_ExpectedRunningState != kStarted || !m_waitingAddress.isEmpty())) {
+        return;
+    }
+    // A desktop client retries inside the existing process. Its presence alone
+    // is not evidence of an active session. Do not spawn a second client.
+    if ((line.endsWith("NOTE: disconnected from server") ||
+         line.contains("WARNING: failed to connect to server: ")) &&
+        appConfig().processMode() == Desktop && barrierProcess() &&
+        barrierProcess()->program() == appPath(appConfig().barriercName())) {
+        if (!m_clientRetrying) {
+            m_clientRetrying = true;
+            m_clipboardReadStalled = false;
+            m_clipboardFollowFocus = false;
+            m_effectiveClipboard = -1;
+            setBarrierState(barrierConnecting);
+            setStatus(tr("Server unavailable. Retrying automatically."));
+        }
+        return;
+    }
     if (line.contains("started server") ||
-        line.contains("connected to server") ||
+        line.trimmed() == QStringLiteral("connected to server") ||
+        line.endsWith(": connected to server") ||
         line.contains("server status: active"))
     {
+        m_clientRetrying = false;
         setBarrierState(barrierConnected);
         updateWorkflowPeerHint();
         resetRestartBackoff();
@@ -899,10 +960,6 @@ void MainWindow::startBarrier()
     const QString expectedApp = appPath(barrier_type() == BarrierType::Client
         ? appConfig().barriercName()
         : appConfig().barriersName());
-    if (desktopMode) {
-        terminateDuplicateDesktopProcesses(expectedApp);
-    }
-
     if (desktopMode && barrierProcess() != nullptr) {
         if (barrierProcess()->state() == QProcess::Starting ||
             barrierProcess()->state() == QProcess::Running) {
@@ -912,6 +969,32 @@ void MainWindow::startBarrier()
 
         delete barrierProcess();
         setBarrierProcess(NULL);
+    }
+
+    // A VPN or other interface can come up well after desktop login. Keep the
+    // user's exact bind restriction and poll without launching an input helper.
+    // Reuse the single-shot restart timer so Pause cancels both kinds of retry.
+    const QString bindAddress = appConfig().networkInterface();
+    if (desktopMode && barrier_type() == BarrierType::Server && !bindAddress.isEmpty() &&
+        WindowLifecyclePolicy::waitForLocalAddress(bindAddress, QNetworkInterface::allAddresses())) {
+        if (m_waitingAddress != bindAddress) {
+            m_waitingAddress = bindAddress;
+            m_ExpectedRunningState = kStarted;
+            clearRuntimeTopology();
+            setBarrierState(barrierConnecting);
+            const auto status = tr("Waiting for local address %1. Sharing will start automatically.").arg(bindAddress);
+            appendLogInfo(status);
+            setStatus(status);
+        }
+        m_RestartTimer.start(kAddressCheckMs);
+        return;
+    }
+    if (!m_waitingAddress.isEmpty()) {
+        resetRestartBackoff();
+        setStatus(tr("Weave is starting."));
+    }
+    if (desktopMode) {
+        terminateDuplicateDesktopProcesses(expectedApp);
     }
 
     appendLogDebug("starting process");
@@ -1007,8 +1090,6 @@ void MainWindow::startBarrier()
     m_pLogWindow->startNewInstance();
 
     appendLogInfo("starting " + QString(barrier_type() == BarrierType::Server ? "server" : "client"));
-
-    qDebug() << args;
 
     appendLogDebug(QString("command: %1 %2").arg(app, args.join(" ")));
 
@@ -1341,6 +1422,7 @@ void MainWindow::barrierFinished(int exitCode, QProcess::ExitStatus)
 {
     if (sender() == barrierProcess()) clearRuntimeTopology();
     flushPendingProcessLogs();
+    m_clientRetrying = false;
 
     if (exitCode == 0) {
         appendLogInfo(QString("process exited normally"));
@@ -1391,7 +1473,7 @@ void MainWindow::setBarrierState(qBarrierState state)
     if (state == barrierConnected || state == barrierConnecting)
     {
         disconnect (m_pButtonToggleStart, SIGNAL(clicked()), m_pActionStartBarrier, SLOT(trigger()));
-        connect (m_pButtonToggleStart, SIGNAL(clicked()), m_pActionStopBarrier, SLOT(trigger()));
+        connect (m_pButtonToggleStart, SIGNAL(clicked()), m_pActionStopBarrier, SLOT(trigger()), Qt::UniqueConnection);
         m_pButtonToggleStart->setText(tr("&Stop"));
         m_pButtonToggleStart->setProperty("state", QStringLiteral("stop"));
         m_pButtonReload->setEnabled(true);
@@ -1399,7 +1481,7 @@ void MainWindow::setBarrierState(qBarrierState state)
     else if (state == barrierDisconnected)
     {
         disconnect (m_pButtonToggleStart, SIGNAL(clicked()), m_pActionStopBarrier, SLOT(trigger()));
-        connect (m_pButtonToggleStart, SIGNAL(clicked()), m_pActionStartBarrier, SLOT(trigger()));
+        connect (m_pButtonToggleStart, SIGNAL(clicked()), m_pActionStartBarrier, SLOT(trigger()), Qt::UniqueConnection);
         m_pButtonToggleStart->setText(tr("&Start"));
         m_pButtonToggleStart->setProperty("state", QStringLiteral("start"));
         m_pButtonReload->setEnabled(false);
@@ -1458,6 +1540,8 @@ void MainWindow::setBarrierState(qBarrierState state)
 void MainWindow::resetRestartBackoff()
 {
     m_RestartTimer.stop();
+    m_waitingAddress.clear();
+    m_clientRetrying = false;
     m_UnexpectedExitCount = 0;
 }
 
@@ -2296,6 +2380,10 @@ void MainWindow::clearRuntimeTopology()
     m_runtimeTopology.reset();
     m_hasLaunchTopologyFallback = false;
     m_launchClipboardSharing = -1;
+    m_effectiveClipboard = -1;
+    m_clipboardFollowFocus = false;
+    m_clipboardReadStalled = false;
+    m_excludedDevices = 0;
 }
 
 void MainWindow::updateTopologyPolling()
@@ -2349,15 +2437,55 @@ void MainWindow::updateWorkspaceDashboard()
     auto fallback = configuredTopologyFallback(m_hasLaunchTopologyFallback ? &m_launchTopologyFallback : nullptr);
     const bool readable = m_topologyReadStatus == ReadStatus::Fresh ||
         m_topologyReadStatus == ReadStatus::Stale || m_topologyReadStatus == ReadStatus::NotReady;
-    auto view = m_runtimeTopology.apply(m_topologyReadStatus,
+    // The previous snapshot can still be fresh for a short time after a loss.
+    // Retain its layout, but do not mark the old connection as live.
+    const bool waiting = !m_waitingAddress.isEmpty() || m_clientRetrying ||
+        (appConfig().processMode() == Desktop && barrierState() == barrierConnecting);
+    auto view = m_runtimeTopology.apply(waiting && readable ? ReadStatus::Stale : m_topologyReadStatus,
         readable ? &m_runtimeSnapshot : nullptr, monotonicMillis(), fallback);
     for (auto& device : view.devices)
         device.platform = m_devicePlatforms.resolve(device.name, device.local);
     m_workspaceDashboard->setDevices(view.devices, view.spatial, view.layoutReason);
-    m_workspaceDashboard->setConnectionState(view.status, m_ExpectedRunningState == kStarted, view.canArrange);
+    if (!m_waitingAddress.isEmpty())
+        view.status = tr("Waiting for local address %1. Sharing will start automatically.").arg(m_waitingAddress);
+    else if (m_clientRetrying)
+        view.status = tr("Server unavailable. Retrying automatically.") +
+            (fallback.serverAddress.isEmpty() ? QString() : "\n" + tr("Server: %1").arg(fallback.serverAddress));
+    m_workspaceDashboard->setConnectionState(view.status, m_ExpectedRunningState == kStarted, view.canArrange, waiting);
     const bool fresh = m_topologyReadStatus == ReadStatus::Fresh &&
         classifySnapshot(m_runtimeSnapshot, m_runtimeSnapshot.identity, monotonicMillis()) == ReadStatus::Fresh;
-    m_workspaceDashboard->setClipboardSharingState(runtimeClipboardSharingState(
-        m_ExpectedRunningState == kStarted, fresh,
-        fresh && m_runtimeSnapshot.localRole == Role::Server, m_launchClipboardSharing));
+    auto clipboardState = runtimeClipboardSharingState(m_ExpectedRunningState == kStarted,
+        fresh && !waiting, fresh && m_runtimeSnapshot.localRole == Role::Server, m_launchClipboardSharing);
+    if (m_ExpectedRunningState == kStarted && fresh && !waiting && m_effectiveClipboard >= 0) {
+        if (!m_effectiveClipboard) {
+            clipboardState = tr("Off for this device");
+        } else if (m_clipboardFollowFocus) {
+            clipboardState = m_excludedDevices ?
+                tr("Follows keyboard and mouse · %1 excluded").arg(m_excludedDevices) :
+                tr("Follows keyboard and mouse");
+        } else {
+            clipboardState = m_excludedDevices ? tr("On for this device · %1 excluded").arg(m_excludedDevices) :
+                tr("On for this device");
+        }
+    }
+    m_workspaceDashboard->setClipboardSharingState(clipboardState);
+    if (m_pWorkflowStore) {
+        if (m_clipboardReadStalled && !waiting && barrierState() == barrierConnected &&
+            m_ExpectedRunningState == kStarted) {
+            m_workspaceDashboard->setActivity(tr("Couldn't read the clipboard. Retrying automatically. Copy again to retry now."), {}, true);
+            return;
+        }
+        QString status, time;
+        for (const auto& receipt : m_pWorkflowStore->receipts()) {
+            if (receipt.actionId != "remote_clipboard" && receipt.actionId != "save_to_inbox" &&
+                receipt.actionId != "clipboard_files") continue;
+            time = receipt.createdAt.toLocalTime().toString("HH:mm");
+            // Keep user content, paths and raw diagnostics out of the home view.
+            if (receipt.actionId == "remote_clipboard") status = tr("File clipboard · %1").arg(workflowReceiptStatus(receipt));
+            else if (receipt.actionId == "clipboard_files") status = tr("Incomplete selection · copy the files again");
+            else status = tr("Inbox · %1").arg(workflowReceiptStatus(receipt));
+            break;
+        }
+        m_workspaceDashboard->setActivity(status, time);
+    }
 }

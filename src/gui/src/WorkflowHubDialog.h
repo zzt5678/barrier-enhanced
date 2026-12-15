@@ -4,6 +4,8 @@
 
 class ActionBus;
 class QLabel;
+class QLineEdit;
+class QComboBox;
 class QListWidget;
 class QPushButton;
 class QShowEvent;
@@ -30,6 +32,9 @@ protected:
 private slots:
     void refreshAll();
     void updateDetails();
+    void updateFilters();
+    void copySelected();
+    void translateFilters();
     void executeSuggestion();
     void openSelected();
     void saveSelected();
@@ -49,6 +54,12 @@ private:
     ElidingLabel* m_runtimeLabel;
     QLabel* m_capabilityLabel;
     QLabel* m_previewLabel;
+    QLineEdit* m_search = nullptr;
+    QComboBox* m_kind = nullptr;
+    QPushButton* m_copy = nullptr;
+    QPushButton* m_save = nullptr;
+    QLabel* m_feedback = nullptr;
+    QWidget* m_filters = nullptr;
     QTabWidget* m_tabs;
     QListWidget* m_historyList;
     QListWidget* m_suggestionList;

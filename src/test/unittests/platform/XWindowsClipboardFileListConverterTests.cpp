@@ -79,3 +79,17 @@ TEST(XWindowsClipboardFileListConverterTests, toIClipboard_rejectsDecodedPathOve
 
     XCloseDisplay(display);
 }
+
+TEST(XWindowsClipboardFileListConverterTests, acceptsGnomeFilesWithOrWithoutHeaderAndNoSilentPartialSelection)
+{
+    Display* display = XOpenDisplay(NULL);
+    if (!display) GTEST_SKIP();
+    XWindowsClipboardFileListConverter converter(display, "x-special/gnome-copied-files", true);
+    const std::string paths = "file:///tmp/%E4%B8%AD%20%23%25.txt\r\nfile:///tmp/two%20\r\n";
+    const auto expected = converter.toIClipboard("copy\n"+paths);
+    EXPECT_FALSE(expected.empty());
+    EXPECT_EQ(expected,converter.toIClipboard(paths));
+    EXPECT_EQ(expected,converter.toIClipboard("# comment\ncopy\n"+paths));
+    EXPECT_TRUE(converter.toIClipboard("copy\nfile://otherhost/tmp/one\n"+paths).empty());
+    XCloseDisplay(display);
+}

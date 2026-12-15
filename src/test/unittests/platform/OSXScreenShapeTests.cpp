@@ -18,6 +18,7 @@ int queries = 0;
 CGError queryResult = kCGErrorSuccess;
 CGDisplayCount count = 1, returnedCount = 1;
 CGRect bounds = CGRectMake(0, 0, 1710, 1107);
+CGRect secondBounds = CGRectZero;
 CGDisplayReconfigurationCallBack callback = nullptr;
 void* callbackContext = nullptr;
 bool beginDuringBounds = false;
@@ -43,7 +44,7 @@ extern "C" CGError CGGetActiveDisplayList(uint32_t max, CGDirectDisplayID* ids, 
     if (!scripted) return native<decltype(&CGGetActiveDisplayList)>("CGGetActiveDisplayList")(max, ids, out);
     ++queries;
     *out = max ? returnedCount : count;
-    if (max && returnedCount) ids[0] = 1;
+    for (uint32_t i = 0; i < max && i < returnedCount; ++i) ids[i] = i + 1;
     return queryResult;
 }
 extern "C" CGRect CGDisplayBounds(CGDirectDisplayID id)
@@ -53,7 +54,8 @@ extern "C" CGRect CGDisplayBounds(CGDirectDisplayID id)
         std::thread transition([] { callback(1, kCGDisplayBeginConfigurationFlag, callbackContext); });
         transition.join();
     }
-    return scripted ? bounds : native<decltype(&CGDisplayBounds)>("CGDisplayBounds")(id);
+    return scripted ? (id == 1 ? bounds : secondBounds) :
+        native<decltype(&CGDisplayBounds)>("CGDisplayBounds")(id);
 }
 extern "C" CGDirectDisplayID CGMainDisplayID()
 {
@@ -150,6 +152,38 @@ protected:
         return changed;
     }
 };
+
+TEST_F(OSXScreenShapeTests, asymmetricDisplaysAvoidGapsAndExpiredAnchorsWithoutNativeQueries)
+{
+    bounds = CGRectMake(0, 0, 2560, 1440);
+    secondBounds = CGRectMake(-1080, -240, 1080, 1920);
+    count = returnedCount = 2;
+    EventQueue events;
+    ShapeScreen screen(events);
+    shape(screen, 3640, 1920);
+    const int before = queries;
+    SInt32 x, y, w, h;
+    ASSERT_TRUE(screen.getVisibleAreaAt(-10, -200, x, y, w, h));
+    EXPECT_EQ(-1080, x);
+    EXPECT_EQ(-240, y);
+    EXPECT_EQ(1080, w);
+    EXPECT_EQ(1920, h);
+    EXPECT_FALSE(screen.getVisibleAreaAt(50, -200, x, y, w, h));
+    x = 2550; y = -100;
+    ASSERT_TRUE(screen.adjustPointToVisibleAreaNearAnchor(2559, 20, x, y));
+    EXPECT_EQ(2550, x);
+    EXPECT_EQ(0, y);
+    EXPECT_EQ(before, queries);
+    count = returnedCount = 1;
+    OSXScreenShapeTestAccess::refresh(screen);
+    x = -1064; y = 1580;
+    ASSERT_TRUE(screen.adjustPointToVisibleAreaNearAnchor(-1080, 1580, x, y));
+    EXPECT_EQ(0, x);
+    EXPECT_EQ(1439, y);
+    callback(1, kCGDisplayBeginConfigurationFlag, callbackContext);
+    EXPECT_FALSE(screen.getVisibleAreaAt(0, 0, x, y, w, h));
+    EXPECT_FALSE(screen.adjustPointToVisibleAreaNearAnchor(10, 10, x, y));
+}
 
 TEST_F(OSXScreenShapeTests, deniedAccessibilityIsPermanentInputFailureWithReason)
 {

@@ -804,11 +804,36 @@ Client::leave()
     return true;
 }
 
+bool
+Client::hasUnsentLocalCopy(ClipboardID id)
+{
+    if (!m_ownClipboard[id] || m_sentClipboard[id]) return false;
+    // A completed large send may still be waiting for the retry timer.
+    // Reap it without waiting before deciding whether to reject incoming
+    // data. A new local grab clears the pending flag, so the previous
+    // completion cannot authorize overwriting a newer local copy.
+    if (m_server == nullptr || !m_clipboardSendPending[id] ||
+        !m_pendingFileClipboardPaths[id].empty()) return true;
+    bool sent = false;
+    if (!m_server->reapClipboardSendResult(id, sent)) return true;
+    m_clipboardSendPending[id] = false;
+    m_pendingImmutableClipboard[id].reset();
+    m_pendingClipboardData[id].clear();
+    if (!sent) {
+        scheduleClipboardRetry(id);
+        return true;
+    }
+    m_sentClipboard[id] = true;
+    m_clipboardRetryPending[id] = false;
+    m_clipboardRetryCount[id] = 0;
+    return false;
+}
+
 void
 Client::setClipboard(ClipboardID id, const IClipboard* clipboard)
 {
     if (!m_enableClipboard || id >= kClipboardEnd) return;
-    if (m_ownClipboard[id] && !m_sentClipboard[id]) {
+    if (hasUnsentLocalCopy(id)) {
         LOG((CLOG_INFO "preserving unsent local clipboard %d instead of applying remote clipboard", id));
         return;
     }
@@ -883,7 +908,7 @@ Client::setClipboardData(
             "rejected file clipboard snapshot from legacy protocol peer"));
         return false;
     }
-    if (m_ownClipboard[id] && !m_sentClipboard[id]) {
+    if (hasUnsentLocalCopy(id)) {
         LOG((CLOG_INFO
             "preserving unsent local clipboard %d instead of applying remote snapshot",
             id));
@@ -1256,31 +1281,28 @@ void
 Client::resetOptions()
 {
     m_screen->resetOptions();
+    LOG((CLOG_PRINT "weave clipboard focus 0"));
 }
 
 void
 Client::setOptions(const OptionsList& options)
 {
-    for (OptionsList::const_iterator index = options.begin();
-         index != options.end(); ++index) {
-        const OptionID id       = *index;
+    for (size_t i = 0; i + 1 < options.size(); i += 2) {
+        const OptionID id = options[i];
+        if (id == kOptionClipboardFollowFocus) {
+            LOG((CLOG_PRINT "weave clipboard focus %d", options[i + 1] != 0 ? 1 : 0));
+        }
         if (id == kOptionClipboardSharing) {
-            index++;
-            if (*index == static_cast<OptionValue>(false)) {
+            const bool enabled = options[i + 1] != 0;
+            if (!enabled) {
                 LOG((CLOG_NOTE "clipboard sharing is disabled"));
             }
-            const bool enabled = *index != 0;
             if (m_enableClipboard && !enabled) {
                 supersedeFileClipboard("clipboard sharing disabled");
-                for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
-                    m_clipboardSendPending[id] = false;
-                    m_pendingImmutableClipboard[id].reset();
-                    m_pendingClipboardData[id].clear();
-                }
+                resetClipboardOwnership();
             }
             m_enableClipboard = enabled;
-
-            break;
+            LOG((CLOG_PRINT "weave clipboard client %d", enabled ? 1 : 0));
         }
     }
 
@@ -2393,14 +2415,21 @@ Client::handleConnected(const Event&, void*)
     LOG((CLOG_DEBUG1 "connected;  wait for hello"));
     cleanupConnecting();
     setupConnection();
+    resetClipboardOwnership();
+}
 
-    // reset clipboard state
+void
+Client::resetClipboardOwnership()
+{
+    // Neither a new connection nor a policy opt-in should revive the
+    // previous session's unsent data or let it veto a fresh arrival.
     for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
         m_ownClipboard[id]  = false;
         m_sentClipboard[id] = false;
         m_clipboardSendPending[id] = false;
         m_pendingImmutableClipboard[id].reset();
         m_pendingClipboardData[id].clear();
+        m_dataClipboard[id].clear();
         clearPendingFileClipboard(id);
         m_clipboardRetryPending[id] = false;
         m_clipboardRetryCount[id] = 0;
@@ -2470,6 +2499,7 @@ Client::handleClipboardGrabbed(const Event& event, void*)
 
     const IScreen::ClipboardInfo* info =
         static_cast<const IScreen::ClipboardInfo*>(event.getData());
+    if (!info || info->m_id >= kClipboardEnd || !m_server) return;
     if (info->m_id == kClipboardClipboard) {
         supersedeFileClipboard("local clipboard grab");
     }

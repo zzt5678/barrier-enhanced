@@ -2,6 +2,7 @@
 #include "barrier/Clipboard.h"
 #include "base/Log.h"
 #include "mt/ThreadShutdown.h"
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -27,7 +28,8 @@ struct OSXClipboardWorker::Context {
     std::uint64_t generation = 0;
     std::uint64_t lifetime = 0;
     UInt32 sequence = 0, readySequence = 0;
-    std::chrono::steady_clock::time_point nextNativePoll{};
+    bool focused = false, leaving = false, seenInactive = false, entering = false;
+    std::chrono::steady_clock::time_point lastNativePoll{}, interactiveUntil{};
     std::shared_ptr<const String> snapshot;
     Publication pending;
     std::vector<IScreen::ClipboardPublicationInfo> completions;
@@ -85,16 +87,30 @@ void OSXClipboardWorker::start()
     }
 }
 
-void OSXClipboardWorker::poll(UInt32 sequence)
+void OSXClipboardWorker::poll(UInt32 sequence, bool interactive, bool focused)
 {
     start();
     {
         std::lock_guard<std::mutex> lock(m_context->mutex);
         if (m_context->stopping) return;
+        // The first poll on leave samples a copy made just before crossing.
+        // Later background polls consume only the native modification flag.
+        if (!focused) m_context->seenInactive = true;
+        if (focused != m_context->focused) {
+            m_context->leaving = m_context->focused && !focused;
+            m_context->entering = focused && m_context->seenInactive;
+            m_context->focused = focused;
+            m_context->lastNativePoll = {};
+        }
         m_context->sequence = sequence;
         const auto now = std::chrono::steady_clock::now();
-        if (now < m_context->nextNativePoll) return;
-        m_context->nextNativePoll = now + std::chrono::seconds(1);
+        // A foreground action can precede the application's pasteboard write.
+        // Check again on subsequent ticks, then return to the idle rate.
+        if (interactive) m_context->interactiveUntil = now + std::chrono::milliseconds(450);
+        const auto interval = now < m_context->interactiveUntil ?
+            std::chrono::milliseconds(85) : std::chrono::milliseconds(1000);
+        if (now - m_context->lastNativePoll < interval) return;
+        m_context->lastNativePoll = now;
         m_context->poll = true;
     }
     m_context->wake.notify_one();
@@ -109,7 +125,12 @@ void OSXClipboardWorker::cancel()
     m_context->snapshot.reset();
     m_context->ready = false;
     m_context->poll = false;
-    m_context->nextNativePoll = {};
+    m_context->lastNativePoll = {};
+    m_context->interactiveUntil = {};
+    m_context->focused = false;
+    m_context->leaving = false;
+    m_context->seenInactive = false;
+    m_context->entering = false;
     m_context->completions.clear();
 }
 
@@ -173,6 +194,19 @@ void OSXClipboardWorker::run(const std::shared_ptr<Context>& context)
         bool localContent = true;
         unsigned failures = 0;
         std::chrono::steady_clock::time_point retryAfter{};
+        constexpr std::array<unsigned, 4> retrySeconds{{2, 8, 30, 60}};
+        std::size_t backoff = 0;
+        std::uint64_t readLifetime = 0;
+        bool stalled = false;
+        const auto resetRetry = [&] {
+            retryAfter = {};
+            backoff = 0;
+        };
+        const auto setStalled = [&](bool value) {
+            if (value == stalled) return;
+            stalled = value;
+            LOG((CLOG_PRINT "weave clipboard read %s", value ? "stalled" : "resumed"));
+        };
         auto lastSlowLog = std::chrono::steady_clock::now() - std::chrono::seconds(5);
         const auto reportSlow = [&](double milliseconds) {
             const auto now = std::chrono::steady_clock::now();
@@ -184,18 +218,31 @@ void OSXClipboardWorker::run(const std::shared_ptr<Context>& context)
             Context::Publication publication;
             std::uint64_t generation, lifetime;
             UInt32 sequence;
-            bool hasSnapshot;
+            bool hasSnapshot, observeOnly;
             {
                 std::unique_lock<std::mutex> lock(context->mutex);
                 context->wake.wait(lock, [&] { return context->stopping || context->poll || context->pending.data; });
                 if (context->stopping) return;
-                publication = std::move(context->pending);
-                context->pending = {};
+                // Drain the last inactive modification flag before checking
+                // an incoming publication. Never read the inactive payload.
+                const bool baseline = context->entering;
+                context->entering = false;
+                if (!baseline) {
+                    publication = std::move(context->pending);
+                    context->pending = {};
+                }
                 generation = context->generation;
                 lifetime = context->lifetime;
                 sequence = context->sequence;
                 hasSnapshot = bool(context->snapshot);
+                observeOnly = baseline || (!context->focused && !context->leaving);
+                if (!publication.data) context->leaving = false;
                 context->poll = false;
+            }
+            if (readLifetime != lifetime) {
+                readLifetime = lifetime;
+                resetRetry();
+                setStalled(false);
             }
             const auto current = [&] {
                 std::lock_guard<std::mutex> lock(context->mutex);
@@ -204,6 +251,9 @@ void OSXClipboardWorker::run(const std::shared_ptr<Context>& context)
             const auto observedLocalChange = [&] {
                 std::lock_guard<std::mutex> lock(context->mutex);
                 if (context->stopping) return;
+                // A slow operation from the preceding focus period cannot
+                // cancel a new arrival while its baseline is still queued.
+                if (context->entering && lifetime == context->lifetime) return;
                 // The native board survives cancel/re-enable. Its physical
                 // modification is authoritative even if the reader belongs to
                 // an older lifetime; only that reader's completion is stale.
@@ -233,11 +283,14 @@ void OSXClipboardWorker::run(const std::shared_ptr<Context>& context)
                 catch (const std::exception&) { result = OSXClipboard::PublishResult::Failed; }
                 if (nativeChange) {
                     localContent = true;
+                    resetRetry();
                     observedLocalChange();
                 }
                 else if (result == OSXClipboard::PublishResult::Succeeded ||
                          result == OSXClipboard::PublishResult::FailedAfterCommit) {
                     localContent = false;
+                    resetRetry();
+                    if (result == OSXClipboard::PublishResult::Succeeded) setStalled(false);
                 }
                 const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
                 if (reportSlow(elapsed)) {
@@ -260,11 +313,21 @@ void OSXClipboardWorker::run(const std::shared_ptr<Context>& context)
                 continue;
             }
             const bool changed = clipboard.synchronize();
+            if (observeOnly) {
+                // An inactive client starting with pre-existing clipboard
+                // data must not export that old value on first entry.
+                if (changed || !hasSnapshot) {
+                    localContent = false;
+                    resetRetry();
+                    setStalled(false);
+                }
+                continue;
+            }
             if (changed) {
                 localContent = true;
+                resetRetry();
                 observedLocalChange();
             }
-            if (changed) retryAfter = {};
             if (!changed && (hasSnapshot || !localContent ||
                 std::chrono::steady_clock::now() < retryAfter)) continue;
             {
@@ -276,21 +339,42 @@ void OSXClipboardWorker::run(const std::shared_ptr<Context>& context)
             }
             const auto began = std::chrono::steady_clock::now();
             OSXClipboardSnapshotResult read;
-            try { read = context->reader(clipboard, context->name, current); }
+            // A slow provider only blocks its disposable helper. Watch the
+            // modification flag on this worker so a later copy can replace
+            // that helper before its deadline, without reading any flavors.
+            bool superseded = false;
+            auto nextCheck = began + std::chrono::milliseconds(125);
+            const auto readCurrent = [&] {
+                if (superseded || !current()) return false;
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= nextCheck) {
+                    nextCheck = now + std::chrono::milliseconds(125);
+                    superseded = clipboard.synchronize();
+                }
+                return !superseded;
+            };
+            try { read = context->reader(clipboard, context->name, readCurrent); }
             catch (const std::exception&) { }
             auto snapshot = std::move(read.data);
             const double marshallingMilliseconds = read.marshallingMilliseconds;
-            if (read.timedOut) {
-                retryAfter = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-                LOG((CLOG_WARN "macOS clipboard provider read timed out; reader stopped, unchanged content retry paused for 30s"));
+            // synchronize() consumes the flag. Preserve it across cancellation
+            // so an older queued remote write cannot overwrite a new local copy.
+            const bool changedDuringRead = superseded || clipboard.synchronize();
+            if (changedDuringRead) {
+                resetRetry();
+                observedLocalChange();
+            }
+            else if (snapshot && current()) {
+                resetRetry();
+                setStalled(false);
             }
             else if (!snapshot && current()) {
-                retryAfter = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-            }
-            const bool changedDuringRead = clipboard.synchronize();
-            if (changedDuringRead) {
-                retryAfter = {};
-                observedLocalChange();
+                const auto delay = retrySeconds[backoff];
+                if (backoff + 1 < retrySeconds.size()) ++backoff;
+                retryAfter = std::chrono::steady_clock::now() + std::chrono::seconds(delay);
+                setStalled(true);
+                LOG((CLOG_WARN "macOS clipboard provider read %s; retry unchanged content in %us",
+                    read.timedOut ? "timed out" : "failed", delay));
             }
             const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
             const auto timings = read.timings;

@@ -333,7 +333,12 @@ void AppConfig::setNestedRemoteMode(bool b) { m_NestedRemoteMode = b; }
 
 bool AppConfig::getNestedRemoteMode() const { return m_NestedRemoteMode; }
 
-void AppConfig::setWorkflowEnabled(bool b) { m_WorkflowEnabled = b; }
+void AppConfig::setWorkflowEnabled(bool b)
+{
+    if (m_WorkflowEnabled == b) return;
+    m_WorkflowEnabled = b;
+    emit workflowEnabledChanged(b);
+}
 
 bool AppConfig::getWorkflowEnabled() const { return m_WorkflowEnabled; }
 

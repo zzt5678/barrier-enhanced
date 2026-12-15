@@ -543,7 +543,7 @@ private:
     // lookup neighboring screen, mapping the coordinate independent of
     // the direction to the neighbor's coordinate space.
     BaseClientProxy*    getNeighbor(BaseClientProxy*, EDirection,
-                            SInt32& x, SInt32& y) const;
+                            SInt32& x, SInt32& y, bool* fullEdge = nullptr) const;
 
     // lookup neighboring screen.  given a position relative to the
     // source screen, find the screen we should move onto and where.
@@ -996,6 +996,11 @@ private:
     // current mouse position (in absolute screen coordinates) on
     // whichever screen is active
     SInt32                m_x, m_y;
+    // Coordinate space in which the current remote pointer was last placed.
+    struct RemoteBounds {
+        SInt32 x = 0, y = 0, w = 0, h = 0;
+        void read(BaseClientProxy* client);
+    } m_remoteBounds;
 
     // last mouse deltas.  this is needed to smooth out double tap
     // on win32 which reports bogus mouse motion at the edge of
@@ -1022,6 +1027,7 @@ private:
     EDirection            m_switchDir;
     BaseClientProxy*    m_switchScreen;
     bool                m_primaryReturnAnchorActive;
+    bool                m_primaryReturnFullEdge = false;
     std::string         m_primaryReturnAnchorClientName;
     EDirection          m_primaryReturnAnchorDir;
     SInt32              m_primaryReturnAnchorX;
@@ -1126,6 +1132,7 @@ private:
     std::string m_dragFileExt;
     bool                m_ignoreFileTransfer;
     bool                m_enableClipboard;
+    bool                m_clipboardFollowFocus = false;
 
     // local shortcut mode - when enabled, shortcut keys are handled locally
     // when mouse is on primary screen, preventing conflicts with remote

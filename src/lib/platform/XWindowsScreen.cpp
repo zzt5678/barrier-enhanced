@@ -1002,6 +1002,9 @@ XWindowsScreen::leave()
 		m_filtered.clear();
 	}
 
+	// Preserve the last foreground copy even if its owner notification
+	// is still queued. This is an owner query, not a provider data read.
+	if (m_clipboardFollowFocus) checkClipboards();
 	// now off screen
 	m_xi2RawMotionOwned = false;
 	m_xi2MotionRemainderX = 0.0;
@@ -1036,6 +1039,7 @@ bool
 XWindowsScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
 {
 	// fail if we don't have the requested clipboard
+	if (m_clipboardFollowFocus && id == kClipboardSelection) return true;
 	if (m_clipboard[id] == NULL) {
 		return false;
 	}
@@ -1069,6 +1073,7 @@ XWindowsScreen::setClipboard(ClipboardID id, const IClipboard* clipboard)
 void
 XWindowsScreen::checkClipboards()
 {
+	if (m_clipboardFollowFocus && !m_isOnScreen) return;
 	if (!m_clipboardSnapshotContext) {
 		return;
 	}
@@ -1175,13 +1180,17 @@ XWindowsScreen::resetOptions()
 {
 	m_xtestIsXineramaUnaware = true;
 	m_preserveFocus = false;
+	m_clipboardFollowFocus = false;
 }
 
 void
 XWindowsScreen::setOptions(const OptionsList& options)
 {
 	for (UInt32 i = 0, n = options.size(); i < n; i += 2) {
-		if (options[i] == kOptionXTestXineramaUnaware) {
+		if (options[i] == kOptionClipboardFollowFocus) {
+			m_clipboardFollowFocus = options[i + 1] != 0;
+		}
+		else if (options[i] == kOptionXTestXineramaUnaware) {
 			m_xtestIsXineramaUnaware = (options[i + 1] != 0);
 			LOG((CLOG_DEBUG1 "XTest is Xinerama unaware %s", m_xtestIsXineramaUnaware ? "true" : "false"));
 		}
@@ -1463,6 +1472,15 @@ XWindowsScreen::observeClipboardOwner(ClipboardID id, Window owner,
 		return;
 	}
 
+	if (m_clipboardFollowFocus && (id == kClipboardSelection || !m_isOnScreen)) {
+		// An unfocused clipboard manager is not claiming the shared
+		// clipboard. Do not request its data or announce a remote grab.
+		if (owner != knownOwner || id == kClipboardSelection) {
+			std::lock_guard<std::mutex> lock(m_clipboardSnapshotContext->mutex);
+			m_clipboardSnapshotContext->snapshots.invalidate(id, owner);
+		}
+		return;
+	}
 	if (owner == None || owner == m_window) {
 		std::lock_guard<std::mutex> lock(
 			m_clipboardSnapshotContext->mutex);
@@ -1492,6 +1510,17 @@ XWindowsScreen::bootstrapClipboardSnapshots()
 	for (ClipboardID id = 0; id < kClipboardEnd; ++id) {
 		const Window owner = m_impl->XGetSelectionOwner(
 			m_display, m_clipboard[id]->getSelection());
+		if (!m_isPrimary) {
+			// An existing owner (often the desktop clipboard manager) is
+			// only a baseline. Announcing its pre-session bytes as a new
+			// copy rejects the first real server snapshot after login.
+			// Do not supersede a live XFixes event that already arrived.
+			std::lock_guard<std::mutex> lock(m_clipboardSnapshotContext->mutex);
+			auto& snapshots = m_clipboardSnapshotContext->snapshots;
+			if (snapshots.currentOwner(id) == None)
+				snapshots.invalidate(id, owner);
+			continue;
+		}
 		observeClipboardOwner(
 			id, owner, CurrentTime, true,
 			owner != None && owner != m_window);
@@ -1632,6 +1661,22 @@ XWindowsScreen::getCursorPos(SInt32& x, SInt32& y) const
 		x = m_xCenter;
 		y = m_yCenter;
 	}
+}
+
+bool
+XWindowsScreen::getVisibleAreaAt(SInt32 x, SInt32 y, SInt32& ox, SInt32& oy,
+                                 SInt32& width, SInt32& height) const
+{
+	for (const auto& area : m_visibleAreas) {
+		if (visibleAreaContains(area, x, y)) {
+			ox = area.x;
+			oy = area.y;
+			width = area.width;
+			height = area.height;
+			return true;
+		}
+	}
+	return false;
 }
 
 bool

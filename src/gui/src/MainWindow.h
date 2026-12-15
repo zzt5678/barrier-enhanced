@@ -237,6 +237,8 @@ public slots:
         QString m_PendingStdOutLog;
         QString m_PendingStdErrLog;
         QTimer m_RestartTimer;
+        QString m_waitingAddress;
+        bool m_clientRetrying = false;
         QTimer m_ServiceStopAckTimer;
         QElapsedTimer m_ProcessLifetime;
         int m_UnexpectedExitCount;
@@ -255,6 +257,10 @@ public slots:
         RuntimeTopologyFallback m_launchTopologyFallback;
         bool m_hasLaunchTopologyFallback = false;
         int m_launchClipboardSharing = -1;
+        int m_effectiveClipboard = -1;
+        bool m_clipboardFollowFocus = false;
+        bool m_clipboardReadStalled = false;
+        int m_excludedDevices = 0;
         bool m_topologyReadsAllowed = true;
         QString m_topologyDiagnostic;
 

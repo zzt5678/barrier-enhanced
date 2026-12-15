@@ -3,6 +3,7 @@
 #include "platform/XWindowsClipboardURIListPNGConverter.h"
 
 #include <X11/Xlib.h>
+#include <sys/stat.h>
 
 #include <fstream>
 #include <string>
@@ -50,4 +51,20 @@ TEST(XWindowsClipboardURIListPNGConverterTests, fromIClipboard_withPngData_retur
     }
 
     EXPECT_EQ(png, readFile(path));
+    struct stat attrs{};
+    ASSERT_EQ(0, stat(path.c_str(), &attrs));
+    EXPECT_EQ(0u, attrs.st_mode & 0077);
+}
+
+TEST(XWindowsClipboardURIListPNGConverterTests, multipleFilesDoNotBecomeTheFirstImage)
+{
+    Display* display = XOpenDisplay(NULL);
+    if (!display) GTEST_SKIP();
+    XWindowsClipboardURIListPNGConverter converter(display);
+    const std::string png("\x89PNG\r\n\x1a\n", 8);
+    const auto uri=converter.fromIClipboard(png);
+    ASSERT_FALSE(uri.empty());
+    EXPECT_EQ(png,converter.toIClipboard(uri));
+    EXPECT_TRUE(converter.toIClipboard(uri+"file:///tmp/second.png\r\n").empty());
+    XCloseDisplay(display);
 }
