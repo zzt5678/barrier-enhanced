@@ -3890,7 +3890,19 @@ Server::handleClipboardChanged(const Event& event, void* vclient)
 	}
 	const IScreen::ClipboardInfo* info =
 		static_cast<const IScreen::ClipboardInfo*>(event.getData());
-	onClipboardChanged(sender, info->m_id, info->m_sequenceNumber);
+	if (!info || !onClipboardChanged(sender, info->m_id, info->m_sequenceNumber)) {
+		return;
+	}
+	// A slow file provider can finish after the handoff timer has skipped
+	// the pending snapshot. Unlike text, the committed paths need a separate
+	// transfer. Coalesce with any existing timer so the normal replay path
+	// checks the latest owner, destination and policy before sending.
+	if (m_clipboardFollowFocus && info->m_id == kClipboardClipboard &&
+		sender == m_primaryClient && m_active != sender && clipboardAllowed(m_active) &&
+		m_clipboards[info->m_id].m_clipboardOwner == getName(sender) &&
+		RemoteFileClipboard::containsFileList(m_clipboards[info->m_id].m_clipboard)) {
+		scheduleClipboardSync(false);
+	}
 }
 
 void

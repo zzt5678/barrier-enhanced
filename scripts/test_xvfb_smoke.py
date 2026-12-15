@@ -57,9 +57,8 @@ def main():
     if args.mixed_resolution and (args.clipboard_focus or args.extended_clipboard or
                                   args.clipboard_policy or args.motion_burst or args.file_mib):
         parser.error("--mixed-resolution runs on its own pair of displays")
-    if args.clipboard_focus and (args.extended_clipboard or args.clipboard_policy or
-                                 args.motion_burst or args.file_mib):
-        parser.error("--clipboard-focus is a separate suite; only --cycles can be combined")
+    if args.clipboard_focus and (args.extended_clipboard or args.clipboard_policy or args.motion_burst):
+        parser.error("--clipboard-focus only accepts --cycles and --file-mib")
     if not 1 <= args.cycles <= 10000:
         parser.error("--cycles must be between 1 and 10000")
     if not 0 <= args.file_mib <= 64:
@@ -286,25 +285,37 @@ def main():
             cross(False)
             wait_for(lambda: paste(server_env) == b"foreground-B2", "active B2 wins on return")
 
-            fixture = root / "选择 #1.txt"
-            fixture.write_text("中文 🧑‍💻\n", encoding="utf-8")
-            urls = (fixture.as_uri() + "\r\n").encode()
-            copy(server_env, urls, "focused-file", target="text/uri-list")
-            wait_for(lambda: "cached local file clipboard" in logs("server"), "focus file prefetch")
-            cross(True)
-            def file_ready():
-                value = paste(client_env, target="text/uri-list")
+            def file_ready(env, source, expected):
+                value = paste(env, target="text/uri-list")
                 if not value:
                     return False
                 paths = [Path(unquote(urlparse(line).path)).resolve()
                          for line in value.decode().splitlines() if line]
-                return (len(paths) == 1 and root in paths[0].parents and paths[0] != fixture and
-                        paths[0].is_file() and paths[0].read_bytes() == fixture.read_bytes())
-            wait_for(file_ready, "focused file clipboard transfer")
-            report["checks"].append("explicit file selection arrived with identical bytes")
-            copy(client_env, b"after-file", "after-file")
+                return (len(paths) == 1 and root in paths[0].parents and paths[0] != source and
+                        paths[0].name == source.name and paths[0].is_file() and
+                        paths[0].read_bytes() == expected)
+
+            # Leave immediately, including when the native provider is still
+            # preparing its snapshot. Above the in-memory limit the reverse
+            # direction must run the server's asynchronous disk commit timer.
+            for forward in (True, False):
+                sender, receiver = (server_env, client_env) if forward else (client_env, server_env)
+                label = "outgoing" if forward else "return"
+                fixture = root / f"选择 #{label}.txt"
+                payload = os.urandom(args.file_mib * 1024 * 1024) if args.file_mib else (
+                    label + " 中文 🧑‍💻\n").encode()
+                fixture.write_bytes(payload)
+                copy(sender, (fixture.as_uri() + "\r\n").encode(), label, target="text/uri-list")
+                cross(forward)
+                wait_for(lambda: file_ready(receiver, fixture, payload),
+                         "focused file transfer " + label, timeout=25)
+                report[label + "_file_bytes"] = len(payload)
+                report["checks"].append(label + " file preserved its name and exact contents")
+
+            copy(server_env, b"after-file", "after-file")
+            cross(True)
+            wait_for(lambda: paste(client_env) == b"after-file", "text after file transfer")
             cross(False)
-            wait_for(lambda: paste(server_env) == b"after-file", "return after file transfer")
 
             for i in range(args.cycles):
                 suffix = ("中文 👋\tcode\n" * 30000 if i % 5 == 4 else "") + "  "

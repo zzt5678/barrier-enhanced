@@ -3446,6 +3446,64 @@ TEST(ServerReconnectTests, replayClipboardsToActiveDoesNotOverwriteCurrentOwner)
                         kClipboardClipboard));
 }
 
+TEST(ServerReconnectTests, lateFocusedFileSnapshotReschedulesMissedHandoffWithoutReplayingOlderData)
+{
+    Config config;
+    config.addScreen("primary");
+    config.addScreen("client");
+    NiceMock<MockEventQueue> events;
+    ClientProxyEvents clientEvents;
+    IScreenEvents screenEvents;
+    ClipboardEvents clipboardEvents;
+    ServerEvents serverEvents;
+    setEventTypeDefaults(events, clientEvents, screenEvents, clipboardEvents, serverEvents);
+    auto* platform = new DragPlatformScreen();
+    platform->asyncClipboardSnapshots = true;
+    barrier::Screen screen(platform, &events);
+    ClipboardPrimaryClient primary;
+    RoutedBoundBulkRecordingClient client("client");
+    Server server;
+    initializeServer(server, config, primary, events, client);
+    server.m_screen = &screen;
+    server.m_clients.emplace(primary.getName(), &primary);
+    server.m_clientSet.insert(&primary);
+    server.m_enableClipboard = true;
+    server.m_clipboardFollowFocus = true;
+    server.m_active = &primary;
+    auto& clipboard = server.m_clipboards[kClipboardClipboard];
+    clipboard.m_clipboardOwner = primary.getName();
+    clipboard.m_clipboard = makeTextClipboard("old clipboard");
+    IScreen::ClipboardInfo info{kClipboardClipboard, 10};
+    const Event event(Event::kUnknown, nullptr, &info, Event::kDontFreeData);
+    server.handleClipboardGrabbed(event, &primary);
+    EXPECT_TRUE(clipboard.m_pendingClipboardFetch);
+    server.m_active = &client;
+    server.scheduleClipboardSync(false);
+    server.handleClipboardSync(Event(), nullptr);
+    EXPECT_EQ(nullptr, server.m_clipboardSyncTimer);
+    EXPECT_EQ(0u, client.setClipboardCount);
+    EXPECT_EQ(nullptr, server.m_pendingFileClipboardPrefetchTarget);
+
+    // The provider finishes after the handoff timer. Keep file I/O off
+    // the input callback, then route the committed selection exactly once.
+    primary.sourceClipboard = makeSourcePathsClipboard(barrier::fs::u8path("/tmp/late-file.txt"));
+    primary.clipboardAvailable = true;
+    server.handleClipboardChanged(event, &primary);
+    EXPECT_FALSE(clipboard.m_pendingClipboardFetch);
+    ASSERT_NE(nullptr, server.m_clipboardSyncTimer);
+    EXPECT_FALSE(server.m_clipboardFetchPending);
+    EXPECT_EQ(nullptr, server.m_pendingFileClipboardPrefetchTarget);
+    server.handleClipboardSync(Event(), nullptr);
+    EXPECT_EQ(&client, server.m_pendingFileClipboardPrefetchTarget);
+    ASSERT_EQ(1u, server.m_pendingFileClipboardPrefetchPaths.size());
+    EXPECT_EQ(barrier::fs::u8path("/tmp/late-file.txt"), server.m_pendingFileClipboardPrefetchPaths[0]);
+    // A newer active copy must still cancel the queued file.
+    info.m_sequenceNumber = 11;
+    server.handleClipboardGrabbed(event, &client);
+    EXPECT_EQ(nullptr, server.m_pendingFileClipboardPrefetchTarget);
+    EXPECT_TRUE(server.m_pendingFileClipboardPrefetchPaths.empty());
+}
+
 TEST(ServerReconnectTests, replayClipboardsToActivePrefetchesPrimarySourcePaths)
 {
     Config config;

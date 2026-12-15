@@ -279,7 +279,8 @@ ClientProxy1_6::scheduleClipboardSendRetry()
     if (m_clipboardSendRetryTimer != NULL) {
         return;
     }
-    m_clipboardSendRetryTimer = m_events->newOneShotTimer(0.01, this);
+    // A timer addressed to the proxy would go to the heartbeat handler.
+    m_clipboardSendRetryTimer = m_events->newOneShotTimer(0.01, nullptr);
     if (m_clipboardSendRetryTimer != NULL) {
         m_events->adoptHandler(Event::kTimer, m_clipboardSendRetryTimer,
             new TMethodEventJob<ClientProxy1_6>(

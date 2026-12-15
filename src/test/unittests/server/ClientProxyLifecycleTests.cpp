@@ -996,7 +996,7 @@ TEST(ClientProxyLifecycleTests, protocol112CancelAckWaitsForSpoolCleanupBeforeRe
     ClientProxy1_12 proxy("client", control, &server, &events);
     EventQueueTimer* receiveTimer =
         reinterpret_cast<EventQueueTimer*>(static_cast<uintptr_t>(13));
-    EXPECT_CALL(events, newOneShotTimer(_, &proxy))
+    EXPECT_CALL(events, newOneShotTimer(_, nullptr))
         .WillRepeatedly(Return(receiveTimer));
     RecordingProtocolStream* bulk = new RecordingProtocolStream();
     ASSERT_TRUE(proxy.attachBulkChannel(bulk));
@@ -1120,7 +1120,7 @@ TEST(ClientProxyLifecycleTests, protocol112CancelCleanupDeadlineQuarantinesStuck
     std::vector<double> cleanupDelays;
     EventQueueTimer* receiveTimer =
         reinterpret_cast<EventQueueTimer*>(static_cast<uintptr_t>(15));
-    EXPECT_CALL(events, newOneShotTimer(_, &proxy))
+    EXPECT_CALL(events, newOneShotTimer(_, nullptr))
         .Times(AnyNumber())
         .WillRepeatedly(Invoke(
             [&cleanupDelays, receiveTimer](double delay, void*) {
@@ -2376,8 +2376,8 @@ TEST(ClientProxyLifecycleTests, replacementBulkRetriesAfterOldClipboardSenderSto
     Event::Type nextType = Event::kLast;
     setClientProxy16EventDefaults(events, streamEvents, clipboardEvents,
                                   fileEvents, nextType);
-    ON_CALL(events, newOneShotTimer(_, _))
-        .WillByDefault(Return(reinterpret_cast<EventQueueTimer*>(1)));
+    EXPECT_CALL(events, newOneShotTimer(0.01, nullptr))
+        .WillRepeatedly(Return(reinterpret_cast<EventQueueTimer*>(1)));
 
     NiceMock<MockStream>* controlStream = new NiceMock<MockStream>();
     ON_CALL(*controlStream, getEventTarget()).WillByDefault(Return(controlStream));

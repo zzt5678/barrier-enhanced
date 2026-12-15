@@ -136,7 +136,7 @@ On Linux, the isolated tests use temporary Xvfb displays, fresh certificates
 and a loopback port. They require Xvfb, xdotool, xclip, OpenSSL and Pillow.
 
 ```sh
-python3 scripts/test_xvfb_smoke.py --bin-dir build-release/bin --clipboard-focus --cycles 30
+python3 scripts/test_xvfb_smoke.py --bin-dir build-release/bin --clipboard-focus --file-mib 64 --cycles 30
 for direction in left right up down; do
   python3 scripts/test_xvfb_smoke.py --bin-dir build-release/bin --mixed-resolution "$direction"
 done

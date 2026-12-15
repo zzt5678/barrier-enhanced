@@ -383,8 +383,10 @@ ClientProxy1_12::scheduleReceiveCompletionPoll(UInt32 transferId)
     }
     const double delay = (std::min)(m_receiveNextPollDelay, remaining);
     m_receiveCompletionTransferId = transferId;
+    // The proxy is already the heartbeat alarm target. Deliver completion
+    // and cancellation polls to the dedicated timer handler below.
     m_receiveCompletionTimer =
-        m_transactionEvents->newOneShotTimer(delay, this);
+        m_transactionEvents->newOneShotTimer(delay, nullptr);
     if (m_receiveCompletionTimer == NULL) {
         m_receiveCompletionTransferId = 0;
         return false;
