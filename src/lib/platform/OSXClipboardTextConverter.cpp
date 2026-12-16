@@ -44,35 +44,23 @@ std::string OSXClipboardTextConverter::convertString(const std::string& data,
                                                      CFStringEncoding fromEncoding,
                                                      CFStringEncoding toEncoding)
 {
-    CFStringRef stringRef =
-        CFStringCreateWithCString(kCFAllocatorDefault,
-                            data.c_str(), fromEncoding);
-
-    if (stringRef == NULL) {
-        return {};
-    }
-
-    CFIndex buffSize;
-    CFRange entireString = CFRangeMake(0, CFStringGetLength(stringRef));
-
-    CFStringGetBytes(stringRef, entireString, toEncoding,
-                            0, false, NULL, 0, &buffSize);
-
-    char* buffer = new char[buffSize];
-
-    if (buffer == NULL) {
-        CFRelease(stringRef);
-        return {};
-    }
-
-    CFStringGetBytes(stringRef, entireString, toEncoding,
-                            0, false, (UInt8*)buffer, buffSize, NULL);
-
-    std::string result(buffer, buffSize);
-
-    delete[] buffer;
-    CFRelease(stringRef);
-
+    if (data.empty()) return {};
+    std::unique_ptr<const __CFString, decltype(&CFRelease)> value(
+        CFStringCreateWithBytes(kCFAllocatorDefault,
+            reinterpret_cast<const UInt8*>(data.data()), data.size(), fromEncoding, false),
+        CFRelease);
+    if (!value) return {};
+    const CFRange range = CFRangeMake(0, CFStringGetLength(value.get()));
+    CFIndex size = 0;
+    // A legacy encoding can represent only a prefix of a Unicode string.
+    // A partial conversion must never be offered to another application.
+    if (CFStringGetBytes(value.get(), range, toEncoding, 0, false, nullptr, 0, &size)
+            != range.length || size <= 0) return {};
+    std::string result(static_cast<std::size_t>(size), '\0');
+    CFIndex written = 0;
+    if (CFStringGetBytes(value.get(), range, toEncoding, 0, false,
+            reinterpret_cast<UInt8*>(&result[0]), size, &written) != range.length ||
+        written != size) return {};
     return result;
 }
 

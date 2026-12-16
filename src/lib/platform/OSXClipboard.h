@@ -23,13 +23,15 @@
 #include <Carbon/Carbon.h>
 #include <string>
 #include <vector>
+#include <memory>
+#include <functional>
 
 class IOSXClipboardConverter;
 
 //! OS X clipboard implementation
 class OSXClipboard : public IClipboard {
 public:
-    OSXClipboard();
+    explicit OSXClipboard(CFStringRef pasteboardName = kPasteboardClipboard);
     virtual ~OSXClipboard();
 
     //! Test if clipboard is owned by barrier
@@ -45,15 +47,39 @@ public:
     virtual std::string get(EFormat) const;
 
     bool                synchronize();
+    //! Copy a stable snapshot, preferring successfully read PNG over BMP.
+    bool                copyTo(IClipboard* dst) const;
+    struct ReadTimings {
+        double nativeReadMilliseconds = 0;
+        double conversionMilliseconds = 0;
+    };
+    struct PublishTimings {
+        double preparationMilliseconds = 0;
+        double commitMilliseconds = 0;
+    };
+    ReadTimings         lastReadTimings() const { return m_readTimings; }
+    enum class PublishResult { Succeeded, Failed, FailedAfterCommit, Superseded };
+    // Convert into an isolated board before clearing the destination. The
+    // callback must not call Carbon or wait for the worker thread.
+    PublishResult       publish(const IClipboard* src,
+                                const std::function<bool()>& stillCurrent,
+                                PublishTimings* timings = nullptr,
+                                bool* observedLocalChange = nullptr);
 private:
     void                clearConverters();
 
 private:
-    typedef std::vector<IOSXClipboardConverter*> ConverterList;
+    typedef std::vector<std::unique_ptr<IOSXClipboardConverter>> ConverterList;
 
     mutable Time        m_time;
     ConverterList        m_converters;
     PasteboardRef        m_pboard;
+    bool                m_writeFailed = false;
+    mutable bool        m_textReadFailed = false;
+    mutable ReadTimings m_readTimings;
+    // Non-owning references to the static CFSTR constants used by the converters.
+    struct Flavor { PasteboardItemID item; CFStringRef type; };
+    std::vector<Flavor> m_writtenFlavors;
 };
 
 //! Clipboard format converter interface

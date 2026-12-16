@@ -38,7 +38,15 @@ public:
     ~PrimaryClient();
 
 #ifdef BARRIER_TEST_ENV
-    PrimaryClient() : BaseClientProxy("") { }
+    PrimaryClient() :
+        BaseClientProxy(""),
+        m_screen(NULL),
+        m_fakeInputCount(0)
+    {
+        for (UInt32 i = 0; i < kClipboardEnd; ++i) {
+            m_clipboardDirty[i] = false;
+        }
+    }
 #endif
 
     //! @name manipulators
@@ -87,7 +95,7 @@ public:
     Return the jump zone size, the size of the regions on the edges of
     the screen that cause the cursor to jump to another screen.
     */
-    SInt32                getJumpZoneSize() const;
+    virtual SInt32        getJumpZoneSize() const;
 
     //! Get cursor center position
     /*!
@@ -103,18 +111,23 @@ public:
     */
     virtual KeyModifierMask
                         getToggleMask() const;
+    bool                isClipboardDirty(ClipboardID id) const;
 
     //! Get screen lock state
     /*!
     Returns true if the user is locked to the screen.
     */
-    bool                isLockedToScreen() const;
+    virtual bool        isLockedToScreen() const;
+
+    //! Test if the primary screen can safely be entered now.
+    virtual bool        canEnter() const;
 
     //@}
 
     // FIXME -- these probably belong on IScreen
     virtual void        enable();
     virtual void        disable();
+    void                refreshKeyState();
 
     // IScreen overrides
     virtual void*        getEventTarget() const;

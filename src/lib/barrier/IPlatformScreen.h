@@ -26,6 +26,10 @@
 #include "barrier/IKeyState.h"
 #include "barrier/option_types.h"
 
+#include <cstdint>
+#include <memory>
+#include <string>
+
 class IClipboard;
 
 //! Screen interface
@@ -43,6 +47,53 @@ public:
 
     IPlatformScreen(IEventQueue* events) : IKeyState(events) { }
 
+    // Local handoff reconstruction has explicit ownership generations.
+    // Platforms without native release acknowledgement keep their existing
+    // synthesis behavior. These generations never cross the wire.
+    virtual void fakeKeyDownForHandoff(KeyID id, KeyModifierMask mask,
+                                      KeyButton button, std::uint64_t generation)
+    {
+        (void)generation;
+        fakeKeyDown(id, mask, button);
+    }
+    virtual bool fakeKeyUpForHandoff(KeyButton button, std::uint64_t generation)
+    {
+        (void)generation;
+        return fakeKeyUp(button);
+    }
+    virtual void fakeMouseButtonForHandoff(ButtonID button, bool press, std::uint64_t generation)
+    {
+        (void)generation;
+        fakeMouseButton(button, press);
+    }
+
+    // Platforms with an asynchronous clipboard reader can expose its already
+    // validated wire snapshot. The default keeps existing platform behavior.
+    virtual bool getClipboardSnapshot(
+        ClipboardID, std::shared_ptr<const String>*, UInt32*) const
+    {
+        return false;
+    }
+
+    virtual bool setClipboardSnapshot(
+        ClipboardID, const std::shared_ptr<const String>&)
+    {
+        return false;
+    }
+
+    virtual bool setClipboardSnapshot(
+        ClipboardID id, const std::shared_ptr<const String>& data,
+        std::uint64_t publicationId)
+    {
+        (void)publicationId;
+        return setClipboardSnapshot(id, data);
+    }
+
+    virtual bool hasAsyncClipboardPublications() const
+    {
+        return false;
+    }
+
     //! Enable screen
     /*!
     Enable the screen, preparing it to report system and user events.
@@ -50,6 +101,16 @@ public:
     and hiding the cursor.
     */
     virtual void        enable() = 0;
+
+    //! Prepare only the platform input backend before remote handshaking.
+    virtual bool        prepareInputBackend() { return true; }
+
+    //! Probe input-desktop access without installing hooks or capturing input.
+    virtual bool        probeInputBackend(std::string& desktopName) const
+    {
+        desktopName = inputDesktopName();
+        return canEnter();
+    }
 
     //! Disable screen
     /*!
@@ -63,6 +124,30 @@ public:
     Called when the user navigates to this screen.
     */
     virtual void        enter() = 0;
+
+    //! Enter screen and report whether the platform accepted input ownership.
+    /*!
+    Existing platform implementations are assumed to succeed.  Platforms with
+    a fallible input backend override this method so a prepared handoff is not
+    committed before the backend has actually accepted the enter command.
+    */
+    virtual bool        tryEnter()
+    {
+        enter();
+        return true;
+    }
+
+    //! Apply the return position and input ownership as one platform operation.
+    /*!
+    Platforms with a serialized input owner override this to prevent remote
+    pointer parking between the return warp and ownership change. Existing
+    platforms retain their warp-then-enter behavior.
+    */
+    virtual bool        tryEnterAt(SInt32 x, SInt32 y)
+    {
+        warpCursor(x, y);
+        return tryEnter();
+    }
 
     //! Leave screen
     /*!
@@ -86,6 +171,13 @@ public:
     reliably report clipboard ownership changes.
     */
     virtual void        checkClipboards() = 0;
+
+    //! Whether clipboard owner notifications are completed by an isolated
+    //! snapshot worker before clipboardChanged is emitted.
+    virtual bool        hasAsyncClipboardSnapshots() const
+    {
+        return false;
+    }
 
     //! Open screen saver
     /*!
@@ -143,6 +235,21 @@ public:
     */
     virtual bool        isPrimary() const = 0;
 
+    //! Test if this screen can be entered safely
+    /*!
+    Return false when the platform knows the screen is not currently
+    visible/available for cursor entry.  A display that is merely asleep in
+    DPMS power-save mode may still be enterable because the enter path can
+    wake it.
+    */
+    virtual bool        canEnter() const { return true; }
+
+    //! Identity of the input backend validated by a prepared handoff.
+    virtual std::uint64_t inputGeneration() const { return 0; }
+
+    //! Platform desktop currently backing input injection.
+    virtual std::string inputDesktopName() const { return std::string(); }
+
     //@}
 
     // IScreen overrides
@@ -151,6 +258,12 @@ public:
     virtual void        getShape(SInt32& x, SInt32& y,
                             SInt32& width, SInt32& height) const = 0;
     virtual void        getCursorPos(SInt32& x, SInt32& y) const = 0;
+    virtual bool        adjustPointToVisibleAreaNearAnchor(
+                            SInt32, SInt32, SInt32&, SInt32&) { return false; }
+    // Cached bounds of the output under the cursor, in native pointer units.
+    // Edge mapping must never query an OS display server on the input path.
+    virtual bool        getVisibleAreaAt(SInt32, SInt32, SInt32&, SInt32&,
+                            SInt32&, SInt32&) const { return false; }
 
     // IPrimaryScreen overrides
     virtual void        reconfigure(UInt32 activeSides) = 0;
@@ -166,6 +279,11 @@ public:
     // ISecondaryScreen overrides
     virtual void        fakeMouseButton(ButtonID id, bool press) = 0;
     virtual void        fakeMouseMove(SInt32 x, SInt32 y) = 0;
+    virtual bool        tryFakeMouseMove(SInt32 x, SInt32 y)
+    {
+        fakeMouseMove(x, y);
+        return true;
+    }
     virtual void        fakeMouseRelativeMove(SInt32 dx, SInt32 dy) const = 0;
     virtual void        fakeMouseWheel(SInt32 xDelta, SInt32 yDelta) const = 0;
 

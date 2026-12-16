@@ -24,6 +24,7 @@
 
 #include <X11/Xlib.h>
 
+#include <mutex>
 #include <string>
 
 //! X11 utility functions
@@ -37,7 +38,8 @@ public:
     \c *data if \c data is not NULL, saves the property type in \c *type
     if \c type is not NULL, and saves the property format in \c *format
     if \c format is not NULL.  If \c deleteProperty is true then the
-    property is deleted after being read.
+    property is deleted after being read. Format 32 uses native long slots,
+    as required by Xlib on both read and write.
     */
     static bool getWindowProperty(Display*, Window window, Atom property,
                                   std::string* data, Atom* type,
@@ -86,31 +88,21 @@ public:
     */
     static std::string atomsToString(Display* display, const Atom* atom, UInt32 num);
 
-    //! Prepare a property of atoms for use
-    /*!
-    64-bit systems may need to modify a property's data if it's a
-    list of Atoms before using it.
-    */
-    static void convertAtomProperty(std::string& data);
-
     //! Append an Atom to property data
     /*!
-    Converts \p atom to a 32-bit on-the-wire format and appends it to
-    \p data.
+    Appends \p atom to \p data in Xlib native representation.
     */
     static void appendAtomData(std::string& data, Atom atom);
 
     //! Replace an Atom in property data
     /*!
-    Converts \p atom to a 32-bit on-the-wire format and replaces the atom
-    at index \p index in \p data.
+    Replaces the native atom at \p index in \p data with \p atom.
     */
     static void replaceAtomData(std::string& data, UInt32 index, Atom atom);
 
-    //! Append an Time to property data
+    //! Append a timestamp to property data
     /*!
-    Converts \p time to a 32-bit on-the-wire format and appends it to
-    \p data.
+    Appends \p time to \p data in Xlib native representation.
     */
     static void appendTimeData(std::string& data, Time time);
 
@@ -118,7 +110,8 @@ public:
     /*!
     This class sets an X error handler in the c'tor and restores the
     previous error handler in the d'tor.  A lock should only be
-    installed while the display is locked by the thread.
+    installed while the display is locked by the thread. ErrorLock also
+    serializes its process-global X11 handler across threads.
 
     ErrorLock() ignores errors
     ErrorLock(bool* flag) sets *flag to true if any error occurs
@@ -154,7 +147,10 @@ public:
     private:
         typedef int (*XErrorHandler)(Display*, XErrorEvent*);
 
+        static std::recursive_mutex s_processMutex;
+
         Display*        m_display;
+        std::unique_lock<std::recursive_mutex> m_processLock;
         ErrorHandler    m_handler;
         void*            m_userData;
         XErrorHandler    m_oldXHandler;

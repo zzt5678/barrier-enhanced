@@ -26,13 +26,32 @@
 
 #include <X11/Xlib.h>
 
+#include <memory>
+#include <string>
+
 class XWindowsClipboard;
+struct XWindowsClipboardSnapshotWorkerContext;
 class XWindowsKeyState;
 class XWindowsScreenSaver;
+class Thread;
 
 //! Implementation of IPlatformScreen for X11
 class XWindowsScreen : public PlatformScreen {
 public:
+	struct VisibleArea {
+	public:
+		VisibleArea();
+		VisibleArea(SInt32 x, SInt32 y, SInt32 width, SInt32 height,
+			bool primary);
+
+		SInt32            x;
+		SInt32            y;
+		SInt32            width;
+		SInt32            height;
+		bool              primary;
+	};
+	typedef std::vector<VisibleArea> VisibleAreas;
+
     XWindowsScreen(IXWindowsImpl* impl, const char* displayName, bool isPrimary,
         bool disableXInitThreads, int mouseScrollDelta,
         IEventQueue* events);
@@ -74,6 +93,7 @@ public:
     virtual bool        leave() override;
     virtual bool        setClipboard(ClipboardID, const IClipboard*) override;
     virtual void        checkClipboards() override;
+    virtual bool        hasAsyncClipboardSnapshots() const override;
     virtual void        openScreensaver(bool notify) override;
     virtual void        closeScreensaver() override;
     virtual void        screensaver(bool activate) override;
@@ -81,6 +101,72 @@ public:
     virtual void        setOptions(const OptionsList& options) override;
     virtual void        setSequenceNumber(UInt32) override;
     virtual bool        isPrimary() const override;
+	virtual bool        canEnter() const override;
+	static bool         isPrimaryDisplayEnterableForTest(
+	                            bool hasUsableDrmDisplay,
+	                            SInt32 width,
+	                            SInt32 height);
+	static bool         isSecondaryDisplayAdvertisableForTest(
+	                            bool hasUsableDrmDisplay,
+	                            SInt32 width,
+	                            SInt32 height);
+	static bool         isDrmConnectorEnterableForTest(
+	                            const std::string& status,
+	                            const std::string& enabled,
+                            const std::string& dpms);
+	static bool         clampPointToRectForTest(SInt32 rx, SInt32 ry,
+	                            SInt32 rw, SInt32 rh,
+	                            SInt32& x, SInt32& y);
+	static bool         adjustPointToVisibleAreaForTest(
+	                            const VisibleAreas& areas,
+	                            SInt32& x, SInt32& y);
+	static bool         adjustPointToVisibleAreaNearAnchorForTest(
+	                            const VisibleAreas& areas,
+	                            SInt32 anchorX, SInt32 anchorY,
+	                            SInt32& x, SInt32& y);
+	static bool         visibleAreaTopologiesEqualForTest(
+	                            const VisibleAreas& first,
+	                            const VisibleAreas& second);
+	static bool         isExternalSelectionOwnerChangeForTest(
+	                            int eventType,
+	                            int selectionEventType,
+	                            int subtype,
+	                            int setOwnerSubtype,
+	                            Window owner,
+	                            Window ownWindow);
+	static bool         shouldObserveClipboardOnCheckForTest(
+	                            bool hasXFixes,
+	                            Window owner,
+	                            Window knownOwner,
+	                            Window ownWindow);
+	static double       primaryLeaveGrabTimeoutForTest(
+	                            bool lowLatencyMode);
+	static double       primaryLeaveGrabRetrySleepForTest(
+	                            bool lowLatencyMode);
+	static bool         shouldProcessCoreMotionForTest(
+	                            bool isPrimary,
+	                            bool isOnScreen,
+	                            bool xi2Detected,
+	                            bool xi2RawMotionOwned);
+	bool                xi2DetectedForTest() const;
+#ifdef HAVE_XI2
+	static bool         xInputCookieUsableForTest(
+	                            const XGenericEventCookie& cookie,
+	                            int expectedExtension);
+	static bool         xInputEventNeedsPayloadForTest(int eventType);
+	static bool         xInputRawMotionDeltasForTest(
+	                            const XIRawEvent& event,
+	                            double& dx,
+	                            double& dy);
+#endif
+    bool                getVisibleAreaAt(SInt32, SInt32, SInt32&, SInt32&,
+                            SInt32&, SInt32&) const override;
+	virtual bool        adjustPointToVisibleAreaNearAnchor(
+	                            SInt32 anchorX, SInt32 anchorY,
+	                            SInt32& x, SInt32& y) override;
+    virtual void        fakeDraggingFiles(DragFileList fileList) override;
+    virtual const String& getDropTarget() const override;
+    virtual void        setDropTarget(const String& target) override;
 
 protected:
     // IPlatformScreen overrides
@@ -106,6 +192,14 @@ private:
 
     // terminate a selection request
     void                destroyClipboardRequest(Window window);
+    bool                queueClipboardSnapshot(ClipboardID id, Window owner,
+                            Time timestamp, bool announceGrab);
+    void                wakeClipboardSnapshotWorker();
+    void                observeClipboardOwner(ClipboardID id, Window owner,
+                            Time timestamp, bool contentChanged,
+                            bool announceGrab);
+    void                bootstrapClipboardSnapshots();
+    void                stopClipboardSnapshotWorker();
 
     // X I/O error handler
     void                onError();
@@ -124,7 +218,16 @@ private:
     void                saveShape();
     Window                openWindow() const;
     void                openIM();
+	void                releaseResources(bool eventBufferInstalled,
+	                            bool systemHandlerInstalled);
 
+    void                wakeDisplayFromPowerSave();
+    bool                updateVisibleAreasFromRandR();
+    void                setPrimaryVisibleArea(SInt32 x, SInt32 y,
+                            SInt32 width, SInt32 height);
+    void                setVisibleAreas(const VisibleAreas& areas);
+    bool                adjustPointToVisibleArea(const char* operation,
+                            SInt32& x, SInt32& y) const;
     bool                grabMouseAndKeyboard();
     void                onKeyPress(XKeyEvent&);
     void                onKeyRelease(XKeyEvent&, bool isRepeat);
@@ -139,8 +242,9 @@ private:
     int                 y_accumulateMouseScroll(SInt32 yDelta) const;
 
     bool                detectXI2();
+    bool                detectXFixesSelectionNotifications();
 #ifdef HAVE_XI2
-    void                selectXIRawMotion();
+    bool                selectXIRawMotion();
     void                handleXIRawButtonEvent(const XIRawButtonEvent* event);
 #endif
     void                selectEvents(Window) const;
@@ -193,11 +297,15 @@ private:
 
     // true if mouse has entered the screen
     bool                m_isOnScreen;
+    bool                m_clipboardFollowFocus = false;
 
     // screen shape stuff
     SInt32                m_x, m_y;
     SInt32                m_w, m_h;
     SInt32                m_xCenter, m_yCenter;
+    SInt32                m_primaryVisibleX, m_primaryVisibleY;
+    SInt32                m_primaryVisibleW, m_primaryVisibleH;
+    VisibleAreas        m_visibleAreas;
 
     // last mouse position
     SInt32                m_xCursor, m_yCursor;
@@ -223,6 +331,12 @@ private:
     // clipboards
     XWindowsClipboard*    m_clipboard[kClipboardEnd];
     UInt32                m_sequenceNumber;
+    std::shared_ptr<XWindowsClipboardSnapshotWorkerContext>
+                        m_clipboardSnapshotContext;
+    Thread*             m_clipboardSnapshotThread;
+    bool                m_clipboardSnapshotsBootstrapped;
+    bool                m_clipboardSnapshotThreadingEnabled;
+    mutable String        m_dropTargetPath;
 
     // screen saver stuff
     XWindowsScreenSaver*    m_screensaver;
@@ -253,6 +367,9 @@ private:
     int                    m_xkbEventBase;
 
     bool                m_xi2detected;
+    bool                m_xi2RawMotionOwned;
+    double              m_xi2MotionRemainderX;
+    double              m_xi2MotionRemainderY;
 
     // low latency mode - reduces sleep times and increases responsiveness
     bool                m_lowLatencyMode;
@@ -260,6 +377,10 @@ private:
     // XRandR extension stuff
     bool                m_xrandr;
     int                 m_xrandrEventBase;
+
+    // XFixes reports owner changes even when Weave did not own the selection.
+    bool                m_xfixes;
+    int                 m_xfixesEventBase;
 
     IEventQueue*        m_events;
     barrier::KeyMap                m_keyMap;

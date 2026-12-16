@@ -33,17 +33,16 @@
 using ::testing::_;
 using ::testing::Return;
 using ::testing::Matcher;
-using ::testing::MatcherCast;
-using ::testing::Property;
-using ::testing::StrEq;
+using ::testing::Truly;
 using ::testing::AtLeast;
 
 using namespace barrier;
 
 inline const Matcher<const IpcMessage&> IpcLogLineMessageEq(const String& s) {
-    const Matcher<const IpcLogLineMessage&> m(
-        Property(&IpcLogLineMessage::logLine, StrEq(s)));
-    return MatcherCast<const IpcMessage&>(m);
+    return Truly([s](const IpcMessage& message) {
+        const auto* logMessage = dynamic_cast<const IpcLogLineMessage*>(&message);
+        return logMessage != nullptr && logMessage->logLine() == s;
+    });
 }
 
 TEST(IpcLogOutputterTests, write_threadingEnabled_bufferIsSent)
@@ -97,6 +96,40 @@ TEST(IpcLogOutputterTests, write_underBufferMaxSize_allLinesAreSent)
     // log more lines than the buffer can contain
     outputter.write(kNOTE, "mock 1");
     outputter.write(kNOTE, "mock 2");
+    outputter.sendBuffer();
+}
+
+TEST(IpcLogOutputterTests, write_overBufferMaxBytes_oldestLinesAreTruncated)
+{
+    MockIpcServer mockServer;
+
+    ON_CALL(mockServer, hasClients(_)).WillByDefault(Return(true));
+
+    EXPECT_CALL(mockServer, hasClients(_)).Times(1);
+    EXPECT_CALL(mockServer, send(IpcLogLineMessageEq("2222\n3333\n"), _)).Times(1);
+
+    IpcLogOutputter outputter(mockServer, kIpcClientUnknown, false);
+    outputter.bufferMaxBytes(9);
+
+    outputter.write(kNOTE, "1111");
+    outputter.write(kNOTE, "2222");
+    outputter.write(kNOTE, "3333");
+    outputter.sendBuffer();
+}
+
+TEST(IpcLogOutputterTests, write_overBufferMaxLineBytes_lineIsTruncated)
+{
+    MockIpcServer mockServer;
+
+    ON_CALL(mockServer, hasClients(_)).WillByDefault(Return(true));
+
+    EXPECT_CALL(mockServer, hasClients(_)).Times(1);
+    EXPECT_CALL(mockServer, send(IpcLogLineMessageEq("01234... [truncated]\n"), _)).Times(1);
+
+    IpcLogOutputter outputter(mockServer, kIpcClientUnknown, false);
+    outputter.bufferMaxLineBytes(20);
+
+    outputter.write(kNOTE, "012345678901234567890123456789");
     outputter.sendBuffer();
 }
 

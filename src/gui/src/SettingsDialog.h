@@ -25,6 +25,11 @@
 #include "BarrierLocale.h"
 
 class AppConfig;
+class QCheckBox;
+class QSpinBox;
+class QLabel;
+class QPushButton;
+class QGroupBox;
 
 class SettingsDialog : public QDialog, public Ui::SettingsDialogBase
 {
@@ -42,11 +47,28 @@ class SettingsDialog : public QDialog, public Ui::SettingsDialogBase
     private:
         AppConfig& m_appConfig;
         BarrierLocale m_Locale;
+        QCheckBox* m_pCheckBoxWorkflowEnabled;
+        QCheckBox* m_pCheckBoxWorkflowSuggestions;
+        QCheckBox* m_pCheckBoxShowTrayNotifications;
+        QSpinBox* m_pSpinBoxWorkflowHistoryLimit;
+        QSpinBox* m_pSpinBoxWorkflowDormantSeconds;
+        QLabel* m_pLabelWorkflowHistoryLimit;
+        QLabel* m_pLabelWorkflowDormantSeconds;
+        QGroupBox* m_pPlatformGroup;
+        QLabel* m_pLabelPlatformStatus;
+        QLabel* m_pLabelPlatformDetail;
+        QPushButton* m_pButtonPlatformAction;
+
+        void updatePlatformReadiness();
+        void retranslateDynamicUi();
+        void configureResponsiveLayout();
+        void configureTabOrder();
 
     private slots:
         void on_m_pComboLanguage_currentIndexChanged(int index);
         void on_m_pCheckBoxLogToFile_stateChanged(int );
         void on_m_pButtonBrowseLog_clicked();
+        void onPlatformActionClicked();
 };
 
 #endif

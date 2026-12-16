@@ -37,9 +37,12 @@ public:
     virtual void        close();
     virtual UInt32        read(void* buffer, UInt32 n);
     virtual void        write(const void* buffer, UInt32 n);
+    virtual void        writeLowPriority(const void* buffer, UInt32 n);
     virtual void        shutdownInput();
+    virtual void        setInputPaused(bool paused);
     virtual bool        isReady() const;
     virtual UInt32        getSize() const;
+    virtual UInt32        getBufferedOutputSize() const;
 
 protected:
     // StreamFilter overrides
@@ -55,7 +58,9 @@ private:
 private:
     Mutex                m_mutex;
     UInt32                m_size;
+    bool                  m_packetCodeChecked = false;
     StreamBuffer        m_buffer;
     bool                m_inputShutdown;
+    bool                m_inputPaused;
     IEventQueue*        m_events;
 };

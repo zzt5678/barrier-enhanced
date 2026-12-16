@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "ipc/Ipc.h"
 #include "net/NetworkAddress.h"
 #include "net/TCPSocket.h"
 #include "base/EventTypes.h"
@@ -33,8 +34,10 @@ class SocketMultiplexer;
  */
 class IpcClient {
 public:
-    IpcClient(IEventQueue* events, SocketMultiplexer* socketMultiplexer);
-    IpcClient(IEventQueue* events, SocketMultiplexer* socketMultiplexer, int port);
+    IpcClient(IEventQueue* events, SocketMultiplexer* socketMultiplexer,
+              EIpcClientType clientType = kIpcClientNode);
+    IpcClient(IEventQueue* events, SocketMultiplexer* socketMultiplexer, int port,
+              EIpcClientType clientType = kIpcClientNode);
     virtual ~IpcClient();
 
     //! @name manipulators
@@ -49,6 +52,9 @@ public:
     //! Sends a message to the server.
     void                send(const IpcMessage& message);
 
+    UInt32              processId() const { return m_processId; }
+    UInt32              sessionId() const { return m_sessionId; }
+
     //@}
 
 private:
@@ -61,4 +67,8 @@ private:
     TCPSocket            m_socket;
     IpcServerProxy*    m_server;
     IEventQueue*        m_events;
+    EIpcClientType      m_clientType;
+    UInt32              m_processId;
+    UInt32              m_sessionId;
+    bool                m_connectAttempted;
 };

@@ -20,7 +20,9 @@
 
 #include "net/TSocketMultiplexerMethodJob.h"
 #include "base/TMethodEventJob.h"
+#include "base/Event.h"
 #include "net/TCPSocket.h"
+#include "net/IDataSocket.h"
 #include "mt/Lock.h"
 #include "arch/XArch.h"
 #include "base/Log.h"
@@ -28,11 +30,14 @@
 #include "common/DataDirectories.h"
 #include "io/filesystem.h"
 #include "net/FingerprintDatabase.h"
+#include "net/XSocket.h"
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <cstring>
 #include <cstdlib>
+
+static const int kSecureWriteWindowSize = 128 * 1024;
 #include <memory>
 #include <fstream>
 
@@ -42,8 +47,9 @@
 
 #define MAX_ERROR_SIZE 65535
 
-static const std::size_t MAX_INPUT_BUFFER_SIZE = 1024 * 1024;
-static const float s_retryDelay = 0.01f;
+// Preserve the old 500/1500 x 10ms retry windows as elapsed deadlines.
+static constexpr double kSecureAcceptTimeout = 5.0;
+static constexpr double kSecureConnectTimeout = 15.0;
 
 enum {
     kMsgSize = 128
@@ -78,6 +84,7 @@ SecureSocket::SecureSocket(IEventQueue* events, SocketMultiplexer* socketMultipl
 SecureSocket::~SecureSocket()
 {
     isFatal(true);
+    removeTCPConnectedHandler();
     // take socket from multiplexer ASAP otherwise the race condition
     // could cause events to get called on a dead object. TCPSocket
     // will do this, too, but the double-call is harmless
@@ -94,8 +101,29 @@ void
 SecureSocket::close()
 {
     isFatal(true);
+    removeTCPConnectedHandler();
     freeSSLResources();
     TCPSocket::close();
+}
+
+UInt32
+SecureSocket::read(void* buffer, UInt32 n)
+{
+    const UInt32 bytesRead = TCPSocket::read(buffer, n);
+    if (!m_deferredReadDisconnect.load(std::memory_order_acquire)) {
+        return bytesRead;
+    }
+
+    Lock lock(&getMutex());
+    if (m_deferredReadDisconnect.load(std::memory_order_relaxed) &&
+        m_inputBuffer.getSize() == 0) {
+        const bool stopRetry = m_deferredReadStopRetry;
+        m_deferredReadDisconnect.store(false, std::memory_order_release);
+        m_deferredReadStopRetry = false;
+        disconnect(stopRetry);
+    }
+
+    return bytesRead;
 }
 
 void SecureSocket::freeSSLResources()
@@ -121,6 +149,7 @@ void SecureSocket::freeSSLResources()
 void
 SecureSocket::connect(const NetworkAddress& addr)
 {
+    removeTCPConnectedHandler();
     m_events->adoptHandler(m_events->forIDataSocket().connected(),
                 getEventTarget(),
                 new TMethodEventJob<SecureSocket>(this,
@@ -143,30 +172,60 @@ std::unique_ptr<ISocketMultiplexerJob> SecureSocket::newJob()
 void
 SecureSocket::secureConnect()
 {
-    setJob(std::make_unique<TSocketMultiplexerMethodJob>([this](auto j, auto r, auto w, auto e)
-                                                         { return serviceConnect(j, r, w, e); },
-                                                         getSocket(), isReadable(), isWritable()));
+    handshake_deadline_ = ARCH->time() + kSecureConnectTimeout;
+    handshake_wants_write_ = true;
+    setJob(newHandshakeJob(false));
 }
 
 void
 SecureSocket::secureAccept()
 {
-    setJob(std::make_unique<TSocketMultiplexerMethodJob>([this](auto j, auto r, auto w, auto e)
-                                                         { return serviceAccept(j, r, w, e); },
-                                                         getSocket(), isReadable(), isWritable()));
+    handshake_deadline_ = ARCH->time() + kSecureAcceptTimeout;
+    handshake_wants_write_ = false;
+    setJob(newHandshakeJob(true));
+}
+
+std::unique_ptr<ISocketMultiplexerJob> SecureSocket::newHandshakeJob(bool accepting)
+{
+    return std::make_unique<TSocketMultiplexerMethodJob>(
+        [this, accepting](auto j, auto r, auto w, auto e) {
+            return accepting ? serviceAccept(j, r, w, e) : serviceConnect(j, r, w, e);
+        }, getSocket(), !handshake_wants_write_, handshake_wants_write_,
+        handshake_deadline_);
+}
+
+bool SecureSocket::hasPendingInputNoLock()
+{
+    std::lock_guard<std::mutex> ssl_lock{ssl_mutex_};
+    return m_secureReady && m_ssl && m_ssl->m_ssl && SSL_pending(m_ssl->m_ssl) > 0;
 }
 
 TCPSocket::EJobResult
 SecureSocket::doRead()
 {
+    if (!canReadInputNoLock()) {
+        LOG((CLOG_DEBUG1 "secure socket input backlog full; pausing reads until buffered input is drained"));
+        return kNew;
+    }
+
     UInt8 buffer[4096];
     int bytesRead = 0;
     int status = 0;
+    const bool inputWasEmpty = (m_inputBuffer.getSize() == 0);
+    size_t servicedBytes = 0;
+    const double readStarted = ARCH->time();
 
     if (isSecureReady()) {
-        status = secureRead(buffer, sizeof(buffer), bytesRead);
+        const size_t readSize = getInputReadSizeNoLock(sizeof(buffer));
+        if (readSize == 0) {
+            LOG((CLOG_DEBUG1 "secure socket input backlog full; pausing reads until buffered input is drained"));
+            return kNew;
+        }
+
+        m_secureReadFailureStopsRetry = false;
+        status = secureReadForInput(buffer, static_cast<int>(readSize), bytesRead);
         if (status < 0) {
-            return kBreak;
+            return handleSecureReadFailureNoLock(inputWasEmpty);
         }
         else if (status == 0) {
             return kNew;
@@ -177,24 +236,38 @@ SecureSocket::doRead()
     }
 
     if (bytesRead > 0) {
-        bool wasEmpty = (m_inputBuffer.getSize() == 0);
-
         // slurp up as much as possible
         do {
-            m_inputBuffer.write(buffer, bytesRead);
-
-            if (m_inputBuffer.getSize() > MAX_INPUT_BUFFER_SIZE) {
-                break;
+            if (!queueInputOrDisconnectNoLock(buffer, static_cast<UInt32>(bytesRead))) {
+                return kNew;
+            }
+            servicedBytes += bytesRead;
+            if (!canReadInputNoLock() || servicedBytes >= kReadCallbackByteBudget ||
+                ARCH->time() - readStarted >= kReadCallbackTimeBudget) {
+                if (inputWasEmpty) {
+                    sendEvent(m_events->forIStream().inputReady());
+                }
+                return kNew;
             }
 
-            status = secureRead(buffer, sizeof(buffer), bytesRead);
+            const size_t readSize = getInputReadSizeNoLock(
+                (std::min)(sizeof(buffer), kReadCallbackByteBudget - servicedBytes));
+            if (readSize == 0) {
+                if (inputWasEmpty) {
+                    sendEvent(m_events->forIStream().inputReady());
+                }
+                return kNew;
+            }
+
+            m_secureReadFailureStopsRetry = false;
+            status = secureReadForInput(buffer, static_cast<int>(readSize), bytesRead);
             if (status < 0) {
-                return kBreak;
+                return handleSecureReadFailureNoLock(inputWasEmpty);
             }
         } while (bytesRead > 0 || status > 0);
 
         // send input ready if input buffer was empty
-        if (wasEmpty) {
+        if (inputWasEmpty) {
             sendEvent(m_events->forIStream().inputReady());
         }
     }
@@ -211,7 +284,35 @@ SecureSocket::doRead()
         return kNew;
     }
 
-    return kRetry;
+    // Refresh pending-plaintext scheduling after every pass, including EAGAIN.
+    return kNew;
+}
+
+TCPSocket::EJobResult
+SecureSocket::handleSecureReadFailureNoLock(bool inputWasEmpty)
+{
+    const bool stopRetry = m_secureReadFailureStopsRetry;
+    m_secureReadFailureStopsRetry = false;
+
+    if (m_inputBuffer.getSize() == 0) {
+        disconnect(stopRetry);
+        return kBreak;
+    }
+
+    // A TLS record can yield plaintext before the next SSL_read observes
+    // close_notify or a fatal transport error. Keep that tail readable and
+    // retire the transport only after the consumer drains it.
+    m_deferredReadStopRetry = stopRetry;
+    m_secureReady = false;
+    m_readable = false;
+    m_writable = false;
+    m_deferredReadDisconnect.store(true, std::memory_order_release);
+
+    if (inputWasEmpty) {
+        sendEvent(m_events->forIStream().inputReady());
+    }
+    sendEvent(m_events->forIStream().inputShutdown());
+    return kBreak;
 }
 
 TCPSocket::EJobResult
@@ -225,16 +326,32 @@ SecureSocket::doWrite()
     if (!isSecureReady())
         return kRetry;
 
+    StreamBuffer* outputBuffer = nullptr;
     if (do_write_retry_) {
         bufferSize = do_write_retry_size_;
     } else {
-        bufferSize = m_outputBuffer.getSize();
+        if (m_outputBuffer.getSize() > 0) {
+            outputBuffer = &m_outputBuffer;
+            do_write_retry_low_priority_ = false;
+        }
+        else if (m_lowPriorityOutputBuffer.getSize() > 0) {
+            outputBuffer = &m_lowPriorityOutputBuffer;
+            do_write_retry_low_priority_ = true;
+        }
+        else {
+            return kRetry;
+        }
+
+        bufferSize = outputBuffer->getSize();
+        if (bufferSize > kSecureWriteWindowSize) {
+            bufferSize = kSecureWriteWindowSize;
+        }
         if (bufferSize > do_write_retry_buffer_size_) {
             do_write_retry_buffer_.reset(new char[bufferSize]);
             do_write_retry_buffer_size_ = bufferSize;
         }
         if (bufferSize > 0) {
-            std::memcpy(do_write_retry_buffer_.get(), m_outputBuffer.peek(bufferSize), bufferSize);
+            std::memcpy(do_write_retry_buffer_.get(), outputBuffer->peek(bufferSize), bufferSize);
         }
     }
 
@@ -254,7 +371,9 @@ SecureSocket::doWrite()
     }
 
     if (bytesWrote > 0) {
-        discardWrittenData(bytesWrote);
+        StreamBuffer& writtenBuffer =
+            do_write_retry_low_priority_ ? m_lowPriorityOutputBuffer : m_outputBuffer;
+        discardWrittenData(writtenBuffer, bytesWrote);
         return kNew;
     }
 
@@ -264,14 +383,27 @@ SecureSocket::doWrite()
 int
 SecureSocket::secureRead(void* buffer, int size, int& read)
 {
+    return secureReadInternal(buffer, size, read, true);
+}
+
+int
+SecureSocket::secureReadForInput(void* buffer, int size, int& read)
+{
+    return secureReadInternal(buffer, size, read, false);
+}
+
+int
+SecureSocket::secureReadInternal(void* buffer, int size, int& read,
+                                 bool disconnectOnFatal)
+{
     std::lock_guard<std::mutex> ssl_lock{ssl_mutex_};
 
     if (m_ssl->m_ssl != NULL) {
         LOG((CLOG_DEBUG2 "reading secure socket"));
         read = SSL_read(m_ssl->m_ssl, buffer, size);
 
-        // Check result will cleanup the connection in the case of a fatal
-        checkResult(read, secure_read_retry_);
+        m_secureReadFailureStopsRetry =
+            checkResult(read, secure_read_retry_, disconnectOnFatal);
 
         if (secure_read_retry_) {
             return 0;
@@ -374,6 +506,12 @@ bool SecureSocket::load_certificates(const barrier::fs::path& path)
 // This replaces the previous cert_verify_ignore_callback which bypassed all verification.
 static thread_local barrier::fs::path g_verify_fingerprint_path;
 
+static int reject_certificate(X509_STORE_CTX* ctx)
+{
+    X509_STORE_CTX_set_error(ctx, X509_V_ERR_CERT_REJECTED);
+    return 0;
+}
+
 // Certificate verification callback: accepts only certificates whose fingerprint
 // matches the user-configured fingerprint database. This prevents MITM attacks
 // by verifying identity at the TLS handshake level (not post-handshake).
@@ -381,7 +519,7 @@ static int cert_verify_fingerprint_callback(X509_STORE_CTX* ctx, void*)
 {
     X509* cert = X509_STORE_CTX_get0_cert(ctx);
     if (cert == nullptr) {
-        return 0;
+        return reject_certificate(ctx);
     }
 
     // Compute SHA256 fingerprint of peer's certificate
@@ -390,7 +528,7 @@ static int cert_verify_fingerprint_callback(X509_STORE_CTX* ctx, void*)
     const EVP_MD* sha256 = EVP_sha256();
     if (sha256 == nullptr || X509_digest(cert, sha256, hash, &hash_len) != 1) {
         LOG((CLOG_ERR "failed to compute certificate fingerprint"));
-        return 0;
+        return reject_certificate(ctx);
     }
 
     // Load and check against fingerprint database
@@ -401,19 +539,23 @@ static int cert_verify_fingerprint_callback(X509_STORE_CTX* ctx, void*)
         // ENCRYPTED_AUTHENTICATED mode demands a fingerprint database.
         // Refuse rather than silently accepting any certificate (MITM risk).
         LOG((CLOG_ERR "no trusted fingerprints configured; rejecting unauthenticated connection"));
-        return 0;
+        return reject_certificate(ctx);
     }
 
     // Check if the fingerprint matches any trusted fingerprint
-    barrier::FingerprintData peer_fingerprint(hash, hash + hash_len);
+    barrier::FingerprintData peer_fingerprint;
+    peer_fingerprint.algorithm =
+        barrier::fingerprint_type_to_string(barrier::FingerprintType::SHA256);
+    peer_fingerprint.data.assign(hash, hash + hash_len);
     for (const auto& fp : db.fingerprints()) {
         if (peer_fingerprint == fp) {
+            X509_STORE_CTX_set_error(ctx, X509_V_OK);
             return 1;  // Trusted
         }
     }
 
     LOG((CLOG_ERR "peer certificate fingerprint does not match any trusted fingerprint"));
-    return 0;  // Not trusted — reject the connection during handshake
+    return reject_certificate(ctx);
 }
 
 void
@@ -438,6 +580,10 @@ SecureSocket::initContext(bool server)
     // create new context from method
     SSL_METHOD* m = const_cast<SSL_METHOD*>(method);
     m_ssl->m_context = SSL_CTX_new(m);
+    if (m_ssl->m_context == nullptr) {
+        showError("could not create TLS context");
+        throw XSocketCreate("could not create TLS context");
+    }
 
     // Drop weak protocols. SSLv3 always, then TLSv1.0/1.1 if we lack the
     // modern min-version API (OpenSSL < 1.1.1).
@@ -454,10 +600,6 @@ SecureSocket::initContext(bool server)
              "fingerprint verification will be unavailable (found %s)", OPENSSL_VERSION_TEXT));
     }
 #endif
-
-    if (m_ssl->m_context == NULL) {
-        showError("");
-    }
 
     if (security_level_ == ConnectionSecurityLevel::ENCRYPTED_AUTHENTICATED) {
         // Request peer certificate and verify its fingerprint against the user's
@@ -502,11 +644,9 @@ SecureSocket::secureAccept(int socket)
     checkResult(r, secure_accept_retry_);
 
     if (isFatal()) {
-        // tell user and sleep so the socket isn't hammered.
         LOG((CLOG_ERR "failed to accept secure socket"));
         LOG((CLOG_INFO "client connection may not be secure"));
         m_secureReady = false;
-        ARCH->sleep(1);
         secure_accept_retry_ = 0;
         return -1; // Failed, error out
     }
@@ -519,14 +659,14 @@ SecureSocket::secureAccept(int socket)
                 LOG((CLOG_INFO "accepted secure socket"));
                 if (!ensure_peer_certificate()) {
                     secure_accept_retry_ = 0;
-                    disconnect();
+                    disconnect(true);
                     return -1;// Cert fail, error
                 }
             }
             else {
                 LOG((CLOG_ERR "failed to verify client certificate fingerprint"));
                 secure_accept_retry_ = 0;
-                disconnect();
+                disconnect(true);
                 return -1; // Fingerprint failed, error
             }
         }
@@ -544,7 +684,6 @@ SecureSocket::secureAccept(int socket)
     if (secure_accept_retry_ > 0) {
         LOG((CLOG_DEBUG2 "retry accepting secure socket"));
         m_secureReady = false;
-        ARCH->sleep(s_retryDelay);
         return 0;
     }
 
@@ -559,8 +698,9 @@ SecureSocket::secureConnect(int socket)
     // note that load_certificates acquires ssl_mutex_
     if (!load_certificates(barrier::DataDirectories::ssl_certificate_path())) {
         LOG((CLOG_ERR "could not load client certificates"));
-        // FIXME: this is fatal error, but we current don't disconnect because whole logic in this
-        // function needs to be cleaned up
+        m_secureReady = false;
+        secure_connect_retry_ = 0;
+        return -1;
     }
 
     std::lock_guard<std::mutex> ssl_lock{ssl_mutex_};
@@ -581,6 +721,7 @@ SecureSocket::secureConnect(int socket)
 
     if (isFatal()) {
         LOG((CLOG_ERR "failed to connect secure socket"));
+        m_secureReady = false;
         secure_connect_retry_ = 0;
         return -1;
     }
@@ -589,31 +730,39 @@ SecureSocket::secureConnect(int socket)
     if (secure_connect_retry_ > 0) {
         LOG((CLOG_DEBUG2 "retry connect secure socket"));
         m_secureReady = false;
-        ARCH->sleep(s_retryDelay);
         return 0;
     }
 
     secure_connect_retry_ = 0;
-    // No error, set ready, process and return ok
-    m_secureReady = true;
+    // No transport error. Mark secure only after trust checks pass.
     if (verify_cert_fingerprint(barrier::DataDirectories::trusted_servers_ssl_fingerprints_path())) {
         LOG((CLOG_INFO "connected to secure socket"));
         if (!ensure_peer_certificate()) {
-            disconnect();
+            m_secureReady = false;
             return -1;// Cert fail, error
         }
     }
     else {
         LOG((CLOG_ERR "failed to verify server certificate fingerprint"));
-        disconnect();
+        m_secureReady = false;
         return -1; // Fingerprint failed, error
     }
+    m_secureReady = true;
     LOG((CLOG_DEBUG2 "connected secure socket"));
     if (CLOG->getFilter() >= kDEBUG1) {
         showSecureCipherInfo();
     }
     showSecureConnectInfo();
     return 1;
+}
+
+void
+SecureSocket::handleSecureConnectRetryExhaustion()
+{
+    isFatal(true);
+    // A peer that stops progressing during the handshake is a transport
+    // failure. Close this attempt while allowing ClientApp to reconnect.
+    disconnect(false);
 }
 
 bool
@@ -639,8 +788,8 @@ SecureSocket::ensure_peer_certificate()
     return true;
 }
 
-void
-SecureSocket::checkResult(int status, int& retry)
+bool
+SecureSocket::checkResult(int status, int& retry, bool disconnectOnFatal)
 {
     // ssl_mutex_ is assumed to be acquired
 
@@ -662,11 +811,13 @@ SecureSocket::checkResult(int status, int& retry)
         break;
 
     case SSL_ERROR_WANT_READ:
+        handshake_wants_write_ = false;
         retry++;
         LOG((CLOG_DEBUG2 "want to read, error=%d, attempt=%d", errorCode, retry));
         break;
 
     case SSL_ERROR_WANT_WRITE:
+        handshake_wants_write_ = true;
         // Need to make sure the socket is known to be writable so the impending
         // select action actually triggers on a write. This isn't necessary for
         // m_readable because the socket logic is always readable
@@ -676,11 +827,13 @@ SecureSocket::checkResult(int status, int& retry)
         break;
 
     case SSL_ERROR_WANT_CONNECT:
+        handshake_wants_write_ = true;
         retry++;
         LOG((CLOG_DEBUG2 "want to connect, error=%d, attempt=%d", errorCode, retry));
         break;
 
     case SSL_ERROR_WANT_ACCEPT:
+        handshake_wants_write_ = false;
         retry++;
         LOG((CLOG_DEBUG2 "want to accept, error=%d, attempt=%d", errorCode, retry));
         break;
@@ -716,11 +869,19 @@ SecureSocket::checkResult(int status, int& retry)
         break;
     }
 
+    bool stopRetry = false;
     if (isFatal()) {
         retry = 0;
+        stopRetry =
+            security_level_ == ConnectionSecurityLevel::ENCRYPTED_AUTHENTICATED &&
+            SSL_get_verify_result(m_ssl->m_ssl) != X509_V_OK;
         showError("");
-        disconnect();
+        if (disconnectOnFatal) {
+            disconnect(stopRetry);
+        }
     }
+
+    return stopRetry;
 }
 
 void SecureSocket::showError(const std::string& reason)
@@ -750,11 +911,28 @@ std::string SecureSocket::getError()
 }
 
 void
-SecureSocket::disconnect()
+SecureSocket::disconnect(bool stopRetry)
 {
-    sendEvent(getEvents()->forISocket().stopRetry());
-    sendEvent(getEvents()->forISocket().disconnected());
-    sendEvent(getEvents()->forIStream().inputShutdown());
+    if (stopRetry && !m_stopRetryNotified) {
+        m_stopRetryNotified = true;
+        sendEvent(getEvents()->forISocket().stopRetry());
+    }
+
+    if (m_tlsFailureNotified) {
+        return;
+    }
+
+    m_tlsFailureNotified = true;
+    m_deferredReadDisconnect.store(false, std::memory_order_release);
+    m_deferredReadStopRetry = false;
+    m_secureReady = false;
+    isFatal(true);
+    removeTCPConnectedHandler();
+    // TLS failures are detected while the socket multiplexer owns and runs
+    // this job. Removing it synchronously here would wait on the job-list lock
+    // already held by the current thread. Returning from the callback retires
+    // the job; the destructor still removes jobs during external shutdown.
+    disconnectSocketNoLock(true);
 }
 
 bool SecureSocket::verify_cert_fingerprint(const barrier::fs::path& fingerprint_db_path)
@@ -805,9 +983,14 @@ bool SecureSocket::verify_cert_fingerprint(const barrier::fs::path& fingerprint_
 MultiplexerJobStatus SecureSocket::serviceConnect(ISocketMultiplexerJob* job,
                                                   bool read, bool write, bool error)
 {
-    (void) read;
-
     Lock lock(&getMutex());
+
+    if (ARCH->time() >= handshake_deadline_) {
+        LOG((CLOG_WARN "timed out connecting secure socket"));
+        handleSecureConnectRetryExhaustion();
+        sendTLSConnectionFailedEvent("TLS handshake timed out");
+        return {false, {}};
+    }
 
     int status = 0;
 #ifdef SYSAPI_WIN32
@@ -818,29 +1001,37 @@ MultiplexerJobStatus SecureSocket::serviceConnect(ISocketMultiplexerJob* job,
 
     // If status < 0, error happened
     if (status < 0) {
+        // Direct certificate/configuration failures are permanent. Transport
+        // failures were already classified and disconnected by checkResult().
+        if (!m_tlsFailureNotified) {
+            disconnect(true);
+        }
+        sendTLSConnectionFailedEvent("TLS handshake failed");
         return {false, {}};
     }
 
     // If status > 0, success
     if (status > 0) {
+        removeTCPConnectedHandler();
         sendEvent(m_events->forIDataSocket().secureConnected());
         return newJobOrStopServicing();
     }
 
     // Retry case
-    return {
-        true,
-        std::make_unique<TSocketMultiplexerMethodJob>([this](auto j, auto r, auto w, auto e)
-                                                      { return serviceConnect(j, r, w, e); },
-                                                      getSocket(), isReadable(), isWritable())
-    };
+    return {true, newHandshakeJob(false)};
 }
 
 MultiplexerJobStatus SecureSocket::serviceAccept(ISocketMultiplexerJob* job,
                                                  bool read, bool write, bool error)
 {
-    (void) read;
     Lock lock(&getMutex());
+
+    if (ARCH->time() >= handshake_deadline_) {
+        LOG((CLOG_WARN "timed out accepting secure socket"));
+        isFatal(true);
+        disconnect(false);
+        return {false, {}};
+    }
 
     int status = 0;
 #ifdef SYSAPI_WIN32
@@ -848,8 +1039,11 @@ MultiplexerJobStatus SecureSocket::serviceAccept(ISocketMultiplexerJob* job,
 #elif SYSAPI_UNIX
     status = secureAccept(getSocket()->m_fd);
 #endif
-        // If status < 0, error happened
+    // If status < 0, error happened
     if (status < 0) {
+        // Authentication failures notify permanently inside secureAccept().
+        // Ordinary handshake transport failures remain retryable.
+        disconnect(false);
         return {false, {}};
     }
 
@@ -860,12 +1054,7 @@ MultiplexerJobStatus SecureSocket::serviceAccept(ISocketMultiplexerJob* job,
     }
 
     // Retry case
-    return {
-        true,
-        std::make_unique<TSocketMultiplexerMethodJob>([this](auto j, auto r, auto w, auto e)
-                                                      { return serviceAccept(j, r, w, e); },
-                                                      getSocket(), isReadable(), isWritable())
-    };
+    return {true, newHandshakeJob(true)};
 }
 
 void
@@ -941,4 +1130,19 @@ SecureSocket::handleTCPConnected(const Event& event, void*)
         return;
     }
     secureConnect();
+}
+
+void
+SecureSocket::removeTCPConnectedHandler()
+{
+    m_events->removeHandler(m_events->forIDataSocket().connected(), getEventTarget());
+}
+
+void
+SecureSocket::sendTLSConnectionFailedEvent(const char* msg)
+{
+    IDataSocket::ConnectionFailedInfo* info =
+        new IDataSocket::ConnectionFailedInfo(msg);
+    m_events->addEvent(Event(m_events->forIDataSocket().connectionFailed(),
+                             getEventTarget(), info, Event::kDontFreeData));
 }

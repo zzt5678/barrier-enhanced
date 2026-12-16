@@ -19,6 +19,7 @@
 #pragma once
 
 #include <QObject>
+#include <QByteArray>
 #include <QMutex>
 
 class QTcpSocket;
@@ -35,15 +36,18 @@ public:
 
 signals:
     void readLogLine(const QString& text);
+    void serviceStopAcknowledged(quint64 requestId, quint64 commandGeneration);
 
 private:
-    bool readStream(char* buffer, int length);
     int bytesToInt(const char* buffer, int size);
+    quint64 bytesToUInt64(const char* buffer);
 
 private slots:
     void read();
+    void resetBuffer();
 
 private:
     QTcpSocket* m_Socket;
     QMutex m_Mutex;
+    QByteArray m_Buffer;
 };

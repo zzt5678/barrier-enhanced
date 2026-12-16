@@ -83,6 +83,18 @@ Screen::enable()
     m_enabled = true;
 }
 
+bool
+Screen::prepareInputBackend()
+{
+    return m_screen->prepareInputBackend();
+}
+
+bool
+Screen::probeInputBackend(std::string& desktopName) const
+{
+    return m_screen->probeInputBackend(desktopName);
+}
+
 void
 Screen::disable()
 {
@@ -102,26 +114,55 @@ Screen::disable()
         disableSecondary();
     }
 
+    // Platform disable returns input ownership to the local primary and
+    // removes secondary injection state even when a final enter/leave command
+    // could not be acknowledged during teardown.
+    m_entered = m_isPrimary;
+
     // note deactivation
     m_enabled = false;
 }
 
-void
+bool
 Screen::enter(KeyModifierMask toggleMask)
 {
     assert(m_entered == false);
-    LOG((CLOG_INFO "entering screen"));
+    LOG((CLOG_DEBUG1 "requesting platform screen enter"));
 
-    // now on screen
-    m_entered = true;
+    if (!m_screen->tryEnter()) {
+        LOG((CLOG_WARN "platform rejected screen enter"));
+        return false;
+    }
+    finishEnter(toggleMask);
+    return true;
+}
 
-    m_screen->enter();
+bool
+Screen::enterAt(KeyModifierMask toggleMask, SInt32 x, SInt32 y)
+{
+    assert(m_entered == false);
+    LOG((CLOG_DEBUG1 "requesting positioned platform screen enter"));
+    if (!m_screen->tryEnterAt(x, y)) {
+        LOG((CLOG_WARN "platform rejected positioned screen enter"));
+        return false;
+    }
+    finishEnter(toggleMask);
+    return true;
+}
+
+void
+Screen::finishEnter(KeyModifierMask toggleMask)
+{
     if (m_isPrimary) {
         enterPrimary();
     }
     else {
         enterSecondary(toggleMask);
     }
+
+    // now on screen
+    m_entered = true;
+    LOG((CLOG_INFO "platform screen enter applied"));
 }
 
 bool
@@ -166,13 +207,45 @@ Screen::warpCursor(SInt32 x, SInt32 y)
 void
 Screen::setClipboard(ClipboardID id, const IClipboard* clipboard)
 {
-    m_screen->setClipboard(id, clipboard);
+    if (!m_mock) {
+        m_screen->setClipboard(id, clipboard);
+    }
+}
+
+bool
+Screen::setClipboardChecked(ClipboardID id, const IClipboard* clipboard)
+{
+    return !m_mock && m_screen->setClipboard(id, clipboard);
+}
+
+bool
+Screen::setClipboardSnapshot(
+    ClipboardID id, const std::shared_ptr<const String>& data)
+{
+    return !m_mock && m_screen->setClipboardSnapshot(id, data);
+}
+
+bool
+Screen::setClipboardSnapshot(
+    ClipboardID id, const std::shared_ptr<const String>& data,
+    std::uint64_t publicationId)
+{
+    return !m_mock &&
+        m_screen->setClipboardSnapshot(id, data, publicationId);
+}
+
+bool
+Screen::hasAsyncClipboardPublications() const
+{
+    return !m_mock && m_screen->hasAsyncClipboardPublications();
 }
 
 void
 Screen::grabClipboard(ClipboardID id)
 {
-    m_screen->setClipboard(id, NULL);
+    if (!m_mock) {
+        m_screen->setClipboard(id, NULL);
+    }
 }
 
 void
@@ -216,6 +289,18 @@ Screen::keyUp(KeyID, KeyModifierMask, KeyButton button)
 }
 
 void
+Screen::fakeAllKeysUp()
+{
+    m_screen->fakeAllKeysUp();
+}
+
+void
+Screen::refreshKeyState()
+{
+    m_screen->updateKeyState();
+}
+
+void
 Screen::mouseDown(ButtonID button)
 {
     m_screen->fakeMouseButton(button, true);
@@ -232,6 +317,13 @@ Screen::mouseMove(SInt32 x, SInt32 y)
 {
     assert(!m_isPrimary);
     m_screen->fakeMouseMove(x, y);
+}
+
+bool
+Screen::tryMouseMove(SInt32 x, SInt32 y)
+{
+    assert(!m_isPrimary);
+    return m_screen->tryFakeMouseMove(x, y);
 }
 
 void
@@ -359,12 +451,6 @@ Screen::fakeInputEnd()
     m_screen->fakeInputEnd();
 }
 
-void
-Screen::fakeAllKeysUp()
-{
-    m_screen->fakeAllKeysUp();
-}
-
 bool
 Screen::isOnScreen() const
 {
@@ -393,6 +479,24 @@ Screen::isLockedToScreen() const
 
     // not locked
     return false;
+}
+
+bool
+Screen::canEnter() const
+{
+    return m_screen->canEnter();
+}
+
+std::uint64_t
+Screen::inputGeneration() const
+{
+    return m_screen->inputGeneration();
+}
+
+std::string
+Screen::inputDesktopName() const
+{
+    return m_screen->inputDesktopName();
 }
 
 SInt32
@@ -488,6 +592,15 @@ bool
 Screen::getClipboard(ClipboardID id, IClipboard* clipboard) const
 {
     return m_screen->getClipboard(id, clipboard);
+}
+
+bool
+Screen::getClipboardSnapshot(
+    ClipboardID id, std::shared_ptr<const String>* data,
+    UInt32* snapshotTime) const
+{
+    return !m_mock &&
+        m_screen->getClipboardSnapshot(id, data, snapshotTime);
 }
 
 void

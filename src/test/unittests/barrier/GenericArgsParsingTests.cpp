@@ -17,6 +17,7 @@
 
 #include "barrier/ArgParser.h"
 #include "barrier/ArgsBase.h"
+#include "common/Version.h"
 #include "test/mock/barrier/MockApp.h"
 
 #include "test/global/gtest.h"
@@ -39,6 +40,15 @@ void
 showMockVersion()
 {
     g_versionShowed = true;
+}
+
+TEST(VersionMetadataTests, buildIdentityIncludesRevisionAndDate)
+{
+    EXPECT_EQ(8u, std::string(kBuildRevision).size());
+    EXPECT_EQ(8u, std::string(kBuildDate).size());
+    EXPECT_NE(std::string::npos, std::string(kBuildId).find(kVersion));
+    EXPECT_NE(std::string::npos, std::string(kBuildId).find(kBuildRevision));
+    EXPECT_NE(std::string::npos, std::string(kBuildId).find(kBuildDate));
 }
 
 TEST(GenericArgsParsingTests, parseGenericArgs_logLevelCmd_setLogLevel)
@@ -207,6 +217,38 @@ TEST(GenericArgsParsingTests, parseGenericArgs_noHookCmd_noHookTrue)
     EXPECT_EQ(1, i);
 }
 
+TEST(GenericArgsParsingTests, parseGenericArgs_lowLatencyModeCmd_enableLowLatencyMode)
+{
+    int i = 1;
+    const int argc = 2;
+    const char* kLowLatencyModeCmd[argc] = { "stub", "--low-latency-mode" };
+
+    ArgParser argParser(NULL);
+    ArgsBase argsBase;
+    argParser.setArgsBase(argsBase);
+
+    argParser.parseGenericArgs(argc, kLowLatencyModeCmd, i);
+
+    EXPECT_TRUE(argsBase.m_lowLatencyMode);
+    EXPECT_EQ(1, i);
+}
+
+TEST(GenericArgsParsingTests, parseGenericArgs_nestedRemoteModeCmd_enableNestedRemoteMode)
+{
+    int i = 1;
+    const int argc = 2;
+    const char* kNestedRemoteModeCmd[argc] = { "stub", "--nested-remote-mode" };
+
+    ArgParser argParser(NULL);
+    ArgsBase argsBase;
+    argParser.setArgsBase(argsBase);
+
+    argParser.parseGenericArgs(argc, kNestedRemoteModeCmd, i);
+
+    EXPECT_TRUE(argsBase.m_nestedRemoteMode);
+    EXPECT_EQ(1, i);
+}
+
 TEST(GenericArgsParsingTests, parseGenericArgs_helpCmd_showHelp)
 {
     g_helpShowed = false;
@@ -297,7 +339,7 @@ TEST(GenericArgsParsingTests, parseGenericArgs_dragDropCmdOnNonLinux_enableDragD
 #endif
 
 #ifdef  WINAPI_XWINDOWS
-TEST(GenericArgsParsingTests, parseGenericArgs_dragDropCmdOnLinux_enableDragDropFalse)
+TEST(GenericArgsParsingTests, parseGenericArgs_dragDropCmdOnLinux_enableDragDropTrue)
 {
     int i = 1;
     const int argc = 2;
@@ -309,7 +351,7 @@ TEST(GenericArgsParsingTests, parseGenericArgs_dragDropCmdOnLinux_enableDragDrop
 
     argParser.parseGenericArgs(argc, kDragDropCmd, i);
 
-    EXPECT_FALSE(argsBase.m_enableDragDrop);
+    EXPECT_TRUE(argsBase.m_enableDragDrop);
     EXPECT_EQ(1, i);
 }
 #endif

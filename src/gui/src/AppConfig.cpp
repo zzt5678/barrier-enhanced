@@ -21,20 +21,25 @@
 
 #include <QtCore>
 #include <QtNetwork>
+#include <QStandardPaths>
 
 #if defined(Q_OS_WIN)
-const char AppConfig::m_BarriersName[] = "barriers.exe";
-const char AppConfig::m_BarriercName[] = "barrierc.exe";
+const char AppConfig::m_BarriersName[] = "weaves.exe";
+const char AppConfig::m_BarriercName[] = "weavec.exe";
 const char AppConfig::m_BarrierLogDir[] = "log/";
 #define DEFAULT_PROCESS_MODE Service
 #else
-const char AppConfig::m_BarriersName[] = "barriers";
-const char AppConfig::m_BarriercName[] = "barrierc";
+const char AppConfig::m_BarriersName[] = "weaves";
+const char AppConfig::m_BarriercName[] = "weavec";
 const char AppConfig::m_BarrierLogDir[] = "/var/log/";
 #define DEFAULT_PROCESS_MODE Desktop
 #endif
 
+#if defined(Q_OS_WIN)
+const ElevateMode defaultElevateMode = ElevateAlways;
+#else
 const ElevateMode defaultElevateMode = ElevateAsNeeded;
+#endif
 
 static const char* logLevelNames[] =
 {
@@ -56,12 +61,22 @@ AppConfig::AppConfig(QSettings* settings) :
     m_WizardLastRun(0),
     m_ProcessMode(DEFAULT_PROCESS_MODE),
     m_AutoConfig(true),
+    m_AutoConfigUserSet(false),
     m_ElevateMode(defaultElevateMode),
     m_AutoConfigPrompted(false),
     m_CryptoEnabled(false),
     m_AutoHide(false),
     m_AutoStart(false),
-    m_MinimizeToTray(false)
+    m_MinimizeToTray(false),
+    m_ShowTrayNotifications(false),
+    m_EnableDragDrop(true),
+    m_GameMode(false),
+    m_LowLatencyMode(false),
+    m_NestedRemoteMode(false),
+    m_WorkflowEnabled(true),
+    m_SuggestionsEnabled(true),
+    m_WorkflowHistoryLimit(100),
+    m_WorkflowDormantSeconds(60)
 {
     Q_ASSERT(m_pSettings);
 
@@ -102,6 +117,18 @@ QString AppConfig::barrierProgramDir() const
     return QCoreApplication::applicationDirPath() + "/";
 }
 
+QString AppConfig::workflowInboxDir() const
+{
+    QString baseDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    if (baseDir.isEmpty()) {
+        baseDir = barrierProgramDir() + "workflow";
+    }
+
+    QDir dir(baseDir);
+    dir.mkpath("workflow/inbox");
+    return dir.filePath("workflow/inbox");
+}
+
 void AppConfig::persistLogDir()
 {
     QDir dir = barrierLogDir();
@@ -115,12 +142,7 @@ void AppConfig::persistLogDir()
 
 const QString AppConfig::logFilenameCmd() const
 {
-    QString filename = m_LogFilename;
-#if defined(Q_OS_WIN)
-    // wrap in quotes in case username contains spaces.
-    filename = QString("\"%1\"").arg(filename);
-#endif
-    return filename;
+    return m_LogFilename;
 }
 
 QString AppConfig::logLevelText() const
@@ -145,24 +167,56 @@ void AppConfig::loadSettings()
     m_Interface = settings().value("interface").toString();
     m_LogLevel = settings().value("logLevel", 3).toInt(); // level 3: INFO
     m_LogToFile = settings().value("logToFile", false).toBool();
-    m_LogFilename = settings().value("logFilename", barrierLogDir() + "barrier.log").toString();
+    m_LogFilename = settings().value("logFilename", barrierLogDir() + "weave.log").toString();
     m_WizardLastRun = settings().value("wizardLastRun", 0).toInt();
     m_Language = settings().value("language", QLocale::system().name()).toString();
     m_StartedBefore = settings().value("startedBefore", false).toBool();
+    m_AutoConfigUserSet = settings().value("autoConfigUserSet", false).toBool();
+#if defined(Q_OS_WIN)
     m_AutoConfig = settings().value("autoConfig", true).toBool();
+#else
+    m_AutoConfig = m_AutoConfigUserSet &&
+        settings().value("autoConfig", false).toBool();
+#endif
+    const int processMode = settings().value("processMode",
+                                            QVariant(static_cast<int>(DEFAULT_PROCESS_MODE))).toInt();
+    if (processMode == static_cast<int>(Service)) {
+        m_ProcessMode = Service;
+    }
+    else if (processMode == static_cast<int>(Desktop)) {
+        m_ProcessMode = Desktop;
+    }
+    else {
+        m_ProcessMode = DEFAULT_PROCESS_MODE;
+    }
     QVariant elevateMode = settings().value("elevateModeEnum");
     if (!elevateMode.isValid()) {
         elevateMode = settings().value ("elevateMode",
                                         QVariant(static_cast<int>(defaultElevateMode)));
     }
-    m_ElevateMode = static_cast<ElevateMode>(elevateMode.toInt());
+    const int elevateModeValue = elevateMode.toInt();
+    if (elevateModeValue >= static_cast<int>(ElevateAsNeeded) &&
+        elevateModeValue <= static_cast<int>(ElevateNever)) {
+        m_ElevateMode = static_cast<ElevateMode>(elevateModeValue);
+    }
+    else {
+        m_ElevateMode = defaultElevateMode;
+    }
     m_AutoConfigPrompted = settings().value("autoConfigPrompted", false).toBool();
     m_CryptoEnabled = settings().value("cryptoEnabled", true).toBool();
-    // TODO: set default value of requireClientCertificate to true on Barrier 2.5.0
-    m_RequireClientCertificate = settings().value("requireClientCertificate", false).toBool();
+    m_RequireClientCertificate = settings().value("requireClientCertificate", true).toBool();
     m_AutoHide = settings().value("autoHide", false).toBool();
     m_AutoStart = settings().value("autoStart", false).toBool();
     m_MinimizeToTray = settings().value("minimizeToTray", false).toBool();
+    m_ShowTrayNotifications = settings().value("showTrayNotifications", false).toBool();
+    m_EnableDragDrop = settings().value("enableDragDrop", true).toBool();
+    m_GameMode = settings().value("gameMode", false).toBool();
+    m_LowLatencyMode = settings().value("lowLatencyMode", false).toBool();
+    m_NestedRemoteMode = settings().value("nestedRemoteMode", false).toBool();
+    m_WorkflowEnabled = settings().value("workflowEnabled", false).toBool();
+    m_SuggestionsEnabled = settings().value("workflowSuggestionsEnabled", true).toBool();
+    m_WorkflowHistoryLimit = settings().value("workflowHistoryLimit", 100).toInt();
+    m_WorkflowDormantSeconds = settings().value("workflowDormantSeconds", 60).toInt();
 }
 
 void AppConfig::saveSettings()
@@ -173,10 +227,12 @@ void AppConfig::saveSettings()
     settings().setValue("logLevel", m_LogLevel);
     settings().setValue("logToFile", m_LogToFile);
     settings().setValue("logFilename", m_LogFilename);
-    settings().setValue("wizardLastRun", kWizardVersion);
+    settings().setValue("wizardLastRun", m_WizardLastRun);
     settings().setValue("language", m_Language);
     settings().setValue("startedBefore", m_StartedBefore);
     settings().setValue("autoConfig", m_AutoConfig);
+    settings().setValue("autoConfigUserSet", m_AutoConfigUserSet);
+    settings().setValue("processMode", static_cast<int>(m_ProcessMode));
     // Refer to enum ElevateMode declaration for insight in to why this
     // flag is mapped this way
     settings().setValue("elevateMode", m_ElevateMode == ElevateAlways);
@@ -187,6 +243,15 @@ void AppConfig::saveSettings()
     settings().setValue("autoHide", m_AutoHide);
     settings().setValue("autoStart", m_AutoStart);
     settings().setValue("minimizeToTray", m_MinimizeToTray);
+    settings().setValue("showTrayNotifications", m_ShowTrayNotifications);
+    settings().setValue("enableDragDrop", m_EnableDragDrop);
+    settings().setValue("gameMode", m_GameMode);
+    settings().setValue("lowLatencyMode", m_LowLatencyMode);
+    settings().setValue("nestedRemoteMode", m_NestedRemoteMode);
+    settings().setValue("workflowEnabled", m_WorkflowEnabled);
+    settings().setValue("workflowSuggestionsEnabled", m_SuggestionsEnabled);
+    settings().setValue("workflowHistoryLimit", m_WorkflowHistoryLimit);
+    settings().setValue("workflowDormantSeconds", m_WorkflowDormantSeconds);
     settings().sync();
 }
 
@@ -212,7 +277,11 @@ void AppConfig::setStartedBefore(bool b) { m_StartedBefore = b; }
 
 void AppConfig::setElevateMode(ElevateMode em) { m_ElevateMode = em; }
 
-void AppConfig::setAutoConfig(bool autoConfig) { m_AutoConfig = autoConfig; }
+void AppConfig::setAutoConfig(bool autoConfig)
+{
+    m_AutoConfig = autoConfig;
+    m_AutoConfigUserSet = true;
+}
 
 bool AppConfig::autoConfigPrompted() { return m_AutoConfigPrompted; }
 
@@ -243,3 +312,44 @@ bool AppConfig::getAutoStart() { return m_AutoStart; }
 void AppConfig::setMinimizeToTray(bool b) { m_MinimizeToTray = b; }
 
 bool AppConfig::getMinimizeToTray() { return m_MinimizeToTray; }
+
+void AppConfig::setShowTrayNotifications(bool b) { m_ShowTrayNotifications = b; }
+
+bool AppConfig::getShowTrayNotifications() const { return m_ShowTrayNotifications; }
+
+void AppConfig::setEnableDragDrop(bool b) { m_EnableDragDrop = b; }
+
+bool AppConfig::getEnableDragDrop() const { return m_EnableDragDrop; }
+
+void AppConfig::setGameMode(bool b) { m_GameMode = b; }
+
+bool AppConfig::getGameMode() const { return m_GameMode; }
+
+void AppConfig::setLowLatencyMode(bool b) { m_LowLatencyMode = b; }
+
+bool AppConfig::getLowLatencyMode() const { return m_LowLatencyMode; }
+
+void AppConfig::setNestedRemoteMode(bool b) { m_NestedRemoteMode = b; }
+
+bool AppConfig::getNestedRemoteMode() const { return m_NestedRemoteMode; }
+
+void AppConfig::setWorkflowEnabled(bool b)
+{
+    if (m_WorkflowEnabled == b) return;
+    m_WorkflowEnabled = b;
+    emit workflowEnabledChanged(b);
+}
+
+bool AppConfig::getWorkflowEnabled() const { return m_WorkflowEnabled; }
+
+void AppConfig::setSuggestionsEnabled(bool b) { m_SuggestionsEnabled = b; }
+
+bool AppConfig::getSuggestionsEnabled() const { return m_SuggestionsEnabled; }
+
+void AppConfig::setWorkflowHistoryLimit(int value) { m_WorkflowHistoryLimit = value; }
+
+int AppConfig::getWorkflowHistoryLimit() const { return m_WorkflowHistoryLimit; }
+
+void AppConfig::setWorkflowDormantSeconds(int value) { m_WorkflowDormantSeconds = value; }
+
+int AppConfig::getWorkflowDormantSeconds() const { return m_WorkflowDormantSeconds; }

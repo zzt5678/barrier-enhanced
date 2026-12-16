@@ -17,6 +17,8 @@
  */
 
 #include "ScreenSettingsDialog.h"
+#include "DialogPresentation.h"
+#include <QEvent>
 #include "Screen.h"
 
 #include <QtCore>
@@ -42,6 +44,7 @@ ScreenSettingsDialog::ScreenSettingsDialog(QWidget* parent, Screen* pScreen) :
     m_pScreen(pScreen)
 {
     setupUi(this);
+    DialogPresentation::scrollEditor(this, QSize(560, 680));
 
     m_pLineEditName->setText(check_name_param(m_pScreen->name()));
     m_pLineEditName->setValidator(new QRegExpValidator(ValidScreenName, m_pLineEditName));
@@ -51,6 +54,16 @@ ScreenSettingsDialog::ScreenSettingsDialog(QWidget* parent, Screen* pScreen) :
 
     for (int i = 0; i < m_pScreen->aliases().count(); i++)
         new QListWidgetItem(m_pScreen->aliases()[i], m_pListAliases);
+
+    auto resizeAliases = [this] {
+        const int row = qMax(28, m_pListAliases->sizeHintForRow(0));
+        m_pListAliases->setFixedHeight(qBound(40, row * m_pListAliases->count() + 8, 140));
+    };
+    connect(m_pListAliases->model(), &QAbstractItemModel::rowsInserted, this, resizeAliases);
+    connect(m_pListAliases->model(), &QAbstractItemModel::rowsRemoved, this, resizeAliases);
+    resizeAliases();
+    m_pGroupAliases->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    m_pListAliases->setToolTip(tr("Optional alternate names for this device."));
 
     m_pComboBoxShift->setCurrentIndex(static_cast<int>(m_pScreen->modifier(Screen::Modifier::Shift)));
     m_pComboBoxCtrl->setCurrentIndex(static_cast<int>(m_pScreen->modifier(Screen::Modifier::Ctrl)));
@@ -69,6 +82,12 @@ ScreenSettingsDialog::ScreenSettingsDialog(QWidget* parent, Screen* pScreen) :
     m_pCheckBoxScrollLock->setChecked(m_pScreen->fix(Screen::Fix::ScrollLock));
     m_pCheckBoxXTest->setChecked(m_pScreen->fix(Screen::Fix::XTest));
     m_pCheckBoxPreserveFocus->setChecked(m_pScreen->fix(Screen::Fix::PreserveFocus));
+}
+
+void ScreenSettingsDialog::changeEvent(QEvent* event)
+{
+    if (event->type() == QEvent::LanguageChange) retranslateUi(this);
+    QDialog::changeEvent(event);
 }
 
 void ScreenSettingsDialog::accept()

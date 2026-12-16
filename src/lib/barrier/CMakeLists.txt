@@ -16,6 +16,8 @@
 
 file(GLOB headers "*.h")
 file(GLOB sources "*.cpp")
+list(APPEND sources "${CMAKE_CURRENT_SOURCE_DIR}/SecureRandom.cpp")
+list(REMOVE_DUPLICATES sources)
 
 # arch
 if (WIN32)
@@ -34,6 +36,7 @@ if (BARRIER_ADD_HEADERS)
 endif()
 
 add_library(synlib STATIC ${sources})
+target_link_libraries(synlib weave_topology)
 
 if (UNIX)
     target_link_libraries(synlib arch client ipc net base platform mt server)

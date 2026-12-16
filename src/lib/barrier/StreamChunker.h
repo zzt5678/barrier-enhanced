@@ -19,24 +19,63 @@
 
 #include "barrier/clipboard_types.h"
 #include "base/String.h"
+#include "common/basic_types.h"
+
+#include <atomic>
+#include <memory>
 
 class IEventQueue;
-class Mutex;
+namespace barrier {
+class BulkChannel;
+class ClipboardSendAttempt;
+class FileTransferSendState;
+class IStream;
+}
 
 class StreamChunker {
 public:
-    static void sendFile(const char* filename, IEventQueue* events, void* eventTarget);
-    static void            sendClipboard(
-                            String& data,
+    StreamChunker();
+
+    void sendFile(const char* filename, IEventQueue* events, void* eventTarget,
+                  barrier::IStream* stream = nullptr, UInt32 transferId = 0);
+    void sendFile(const char* filename, IEventQueue* events, void* eventTarget,
+                  barrier::IStream* stream, UInt32 transferId,
+                  const std::shared_ptr<barrier::FileTransferSendState>&
+                      transactionState);
+    bool                   sendClipboardData(
+                            const String& data,
                             size_t size,
                             ClipboardID id,
                             UInt32 sequence,
                             IEventQueue* events,
-                            void* eventTarget);
-    static void            interruptFile();
+                            void* eventTarget,
+                            barrier::IStream* stream = nullptr,
+                            const std::shared_ptr<barrier::BulkChannel>& bulkChannel =
+                                std::shared_ptr<barrier::BulkChannel>(),
+                            const std::shared_ptr<barrier::ClipboardSendAttempt>& attempt =
+                                std::shared_ptr<barrier::ClipboardSendAttempt>());
+    static bool            sendClipboard(
+                            const String& data,
+                            size_t size,
+                            ClipboardID id,
+                            UInt32 sequence,
+                            IEventQueue* events,
+                            void* eventTarget,
+                            barrier::IStream* stream = nullptr,
+                            const std::shared_ptr<barrier::BulkChannel>& bulkChannel =
+                                std::shared_ptr<barrier::BulkChannel>(),
+                            const std::shared_ptr<barrier::ClipboardSendAttempt>& attempt =
+                                std::shared_ptr<barrier::ClipboardSendAttempt>());
+    void                   interruptFile();
+
+#if defined(BARRIER_TEST_ENV)
+    bool                   testShouldInterrupt() const { return shouldInterrupt(); }
+#endif
 
 private:
-    static bool            s_isChunkingFile;
-    static bool            s_interruptFile;
-    static Mutex*        s_interruptMutex;
+    bool                   shouldInterrupt() const;
+
+private:
+    std::atomic<bool>      m_interruptFile;
+    std::shared_ptr<barrier::FileTransferSendState> m_activeFileSendState;
 };

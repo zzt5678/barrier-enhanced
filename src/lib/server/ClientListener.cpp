@@ -20,7 +20,11 @@
 
 #include "server/ClientProxy.h"
 #include "server/ClientProxyUnknown.h"
+#include "server/Server.h"
 #include "barrier/PacketStreamFilter.h"
+#include "barrier/ProtocolUtil.h"
+#include "barrier/protocol_types.h"
+#include "io/IStream.h"
 #include "net/IDataSocket.h"
 #include "net/IListenSocket.h"
 #include "net/ISocketFactory.h"
@@ -37,6 +41,7 @@ ClientListener::ClientListener(const NetworkAddress& address,
                 ISocketFactory* socketFactory,
                 IEventQueue* events,
                                ConnectionSecurityLevel security_level) :
+    m_listen(NULL),
     m_socketFactory(socketFactory),
     m_server(NULL),
     m_events(events),
@@ -136,6 +141,10 @@ ClientListener::handleClientConnecting(const Event&, void*)
                 socket->getEventTarget(),
                 new TMethodEventJob<ClientListener>(this,
                         &ClientListener::handleClientAccepted, socket));
+    m_events->adoptHandler(m_events->forISocket().disconnected(),
+                socket->getEventTarget(),
+                new TMethodEventJob<ClientListener>(this,
+                        &ClientListener::handleClientSocketDisconnected, socket));
 
     // When using non SSL, server accepts clients immediately, while SSL
     // has to call secure accept which may require retry
@@ -151,9 +160,16 @@ ClientListener::handleClientAccepted(const Event&, void* vsocket)
     LOG((CLOG_NOTE "accepted client connection"));
 
     IDataSocket* socket = static_cast<IDataSocket*>(vsocket);
+    m_events->removeHandler(m_events->forClientListener().accepted(),
+                            socket->getEventTarget());
+    m_events->removeHandler(m_events->forISocket().disconnected(),
+                            socket->getEventTarget());
 
-    // filter socket messages, including a packetizing filter
-    barrier::IStream* stream = new PacketStreamFilter(m_events, socket, false);
+    // filter socket messages, including a packetizing filter.  Once the
+    // stream is created, it owns the accepted socket; m_clientSockets only
+    // tracks sockets that are still pending acceptance.
+    barrier::IStream* stream = new PacketStreamFilter(m_events, socket, true);
+    m_clientSockets.erase(socket);
     assert(m_server != NULL);
 
     // create proxy for unknown client
@@ -170,6 +186,24 @@ ClientListener::handleClientAccepted(const Event&, void* vsocket)
                 client,
                 new TMethodEventJob<ClientListener>(this,
                         &ClientListener::handleUnknownClient, client));
+}
+
+void
+ClientListener::handleClientSocketDisconnected(const Event&, void* vsocket)
+{
+    IDataSocket* socket = static_cast<IDataSocket*>(vsocket);
+
+    m_events->removeHandler(m_events->forClientListener().accepted(),
+                            socket->getEventTarget());
+    m_events->removeHandler(m_events->forISocket().disconnected(),
+                            socket->getEventTarget());
+
+    ClientSockets::iterator index = m_clientSockets.find(socket);
+    if (index != m_clientSockets.end()) {
+        LOG((CLOG_NOTE "discarding disconnected pending client socket"));
+        m_clientSockets.erase(index);
+        delete socket;
+    }
 }
 
 void
@@ -194,16 +228,33 @@ ClientListener::handleUnknownClient(const Event&, void* vclient)
                             new TMethodEventJob<ClientListener>(this,
                                 &ClientListener::handleClientDisconnected,
                                 client));
-    } else {
-        auto* stream = unknownClient->getStream();
-        if (stream) {
-            stream->close();
+    }
+    else {
+        std::string bulkName;
+        std::string bulkToken;
+        std::string bulkConnectionBinding;
+        barrier::IStream* bulkStream =
+            unknownClient->orphanBulkStream(
+                bulkName, bulkToken, bulkConnectionBinding);
+        if (bulkStream != NULL) {
+            if (!m_server->attachBulkStream(
+                    bulkName, bulkToken, bulkConnectionBinding, bulkStream)) {
+                ProtocolUtil::writef(bulkStream, kMsgDBulkRejected);
+                bulkStream->close();
+                delete bulkStream;
+            }
+        }
+        else {
+            auto* stream = unknownClient->getStream();
+            if (stream) {
+                stream->close();
+            }
         }
     }
 
     // now finished with unknown client
-    m_events->removeHandler(m_events->forClientProxyUnknown().success(), client);
-    m_events->removeHandler(m_events->forClientProxyUnknown().failure(), client);
+    m_events->removeHandler(m_events->forClientProxyUnknown().success(), unknownClient);
+    m_events->removeHandler(m_events->forClientProxyUnknown().failure(), unknownClient);
     m_newClients.erase(unknownClient);
 
     delete unknownClient;
@@ -222,12 +273,7 @@ ClientListener::handleClientDisconnected(const Event&, void* vclient)
             m_events->removeHandler(m_events->forClientProxy().disconnected(),
                             client);
 
-            // pull out the socket before deleting the client so
-            // we know which socket we no longer need
-            IDataSocket* socket = static_cast<IDataSocket*>(client->getStream());
             delete client;
-            m_clientSockets.erase(socket);
-            delete socket;
 
             break;
         }
@@ -238,6 +284,7 @@ void
 ClientListener::cleanupListenSocket()
 {
     delete m_listen;
+    m_listen = NULL;
 }
 
 void
@@ -245,6 +292,10 @@ ClientListener::cleanupClientSockets()
 {
     ClientSockets::iterator it;
     for (it = m_clientSockets.begin(); it != m_clientSockets.end(); it++) {
+        m_events->removeHandler(m_events->forClientListener().accepted(),
+                                (*it)->getEventTarget());
+        m_events->removeHandler(m_events->forISocket().disconnected(),
+                                (*it)->getEventTarget());
         delete *it;
     }
     m_clientSockets.clear();

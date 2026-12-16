@@ -446,7 +446,7 @@ std::string Config::getCanonicalName(const std::string& name) const
 }
 
 std::string Config::getNeighbor(const std::string& srcName, EDirection srcSide,
-                                float position, float* positionOut) const
+                                float position, float* positionOut, bool* fullEdge) const
 {
 	assert(srcSide >= kFirstDirection && srcSide <= kLastDirection);
 
@@ -464,6 +464,10 @@ std::string Config::getNeighbor(const std::string& srcName, EDirection srcSide,
 	}
 	else {
 		// compute position on neighbor
+		if (fullEdge != nullptr) {
+			const Interval whole(0.0f, 1.0f);
+			*fullEdge = srcEdge->getInterval() == whole && dstEdge->getInterval() == whole;
+		}
 		if (positionOut != NULL) {
 			*positionOut =
 				dstEdge->inverseTransform(srcEdge->transform(position));
@@ -529,6 +533,19 @@ const Config::ScreenOptions* Config::getOptions(const std::string& name) const
 
 	// return options
 	return options;
+}
+
+bool Config::isClipboardSharingEnabled(const std::string& name) const
+{
+    // The global switch is a master switch; a device may opt out, never
+    // override a global disable. Missing options preserve existing behavior.
+    for (const auto& key : {std::string(), getCanonicalName(name)}) {
+        const auto* options = getOptions(key);
+        if (!options) continue;
+        const auto option = options->find(kOptionClipboardSharing);
+        if (option != options->end() && option->second == 0) return false;
+    }
+    return true;
 }
 
 bool
@@ -744,6 +761,12 @@ Config::readSectionOptions(ConfigReadContext& s)
 		else if (name == "clipboardSharing") {
 			addOption("", kOptionClipboardSharing, s.parseBoolean(value));
 		}
+		else if (name == "clipboardFollowFocus") {
+			addOption("", kOptionClipboardFollowFocus, s.parseBoolean(value));
+		}
+		else if (name == "nestedRemoteMode") {
+			addOption("", kOptionNestedRemoteMode, s.parseBoolean(value));
+		}
 
 		else {
 			handled = false;
@@ -848,7 +871,10 @@ Config::readSectionScreens(ConfigReadContext& s)
 			}
 
 			// handle argument
-			if (name == "halfDuplexCapsLock") {
+            if (name == "clipboardSharing") {
+                addOption(screen, kOptionClipboardSharing, s.parseBoolean(value));
+            }
+			else if (name == "halfDuplexCapsLock") {
 				addOption(screen, kOptionHalfDuplexCapsLock,
 					s.parseBoolean(value));
 			}
@@ -906,6 +932,10 @@ Config::readSectionScreens(ConfigReadContext& s)
 			}
 			else if (name == "lowLatencyMode") {
 				addOption(screen, kOptionLowLatencyMode,
+					s.parseBoolean(value));
+			}
+			else if (name == "nestedRemoteMode") {
+				addOption(screen, kOptionNestedRemoteMode,
 					s.parseBoolean(value));
 			}
 			else {
@@ -1365,6 +1395,9 @@ Config::getOptionName(OptionID id)
 	if (id == kOptionScreenPreserveFocus) {
 		return "preserveFocus";
 	}
+	if (id == kOptionClipboardFollowFocus) {
+		return "clipboardFollowFocus";
+	}
 	if (id == kOptionClipboardSharing) {
 		return "clipboardSharing";
 	}
@@ -1373,6 +1406,9 @@ Config::getOptionName(OptionID id)
 	}
 	if (id == kOptionLowLatencyMode) {
 		return "lowLatencyMode";
+	}
+	if (id == kOptionNestedRemoteMode) {
+		return "nestedRemoteMode";
 	}
 	return NULL;
 }
@@ -1391,8 +1427,10 @@ std::string Config::getOptionValue(OptionID id, OptionValue value)
 		id == kOptionWin32KeepForeground ||
 		id == kOptionScreenPreserveFocus ||
 		id == kOptionClipboardSharing ||
+		id == kOptionClipboardFollowFocus ||
 		id == kOptionLocalShortcutMode ||
-		id == kOptionLowLatencyMode) {
+		id == kOptionLowLatencyMode ||
+		id == kOptionNestedRemoteMode) {
 		return (value != 0) ? "true" : "false";
 	}
 	if (id == kOptionModifierMapForShift ||

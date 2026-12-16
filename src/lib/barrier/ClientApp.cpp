@@ -38,6 +38,7 @@
 #include "base/log_outputters.h"
 #include "base/EventQueue.h"
 #include "base/Log.h"
+#include "base/finally.h"
 #include "common/Version.h"
 
 #if WINAPI_MSWINDOWS
@@ -54,15 +55,22 @@
 
 #include <iostream>
 #include <stdio.h>
+#include <algorithm>
+#include <memory>
 #include <sstream>
 
-#define RETRY_TIME 1.0
+namespace {
+static const double kRetryTimeMin = 1.0;
+static const double kRetryTimeMax = 3.0;
+static const double kRetryBackoffMultiplier = 1.5;
+}
 
 ClientApp::ClientApp(IEventQueue* events, CreateTaskBarReceiverFunc createTaskBarReceiver) :
     App(events, createTaskBarReceiver, new ClientArgs()),
     m_client(NULL),
     m_clientScreen(NULL),
-    m_serverAddress(NULL)
+    m_serverAddress(NULL),
+    m_restartTimeout(kRetryTimeMin)
 {
 }
 
@@ -76,8 +84,11 @@ ClientApp::parseArgs(int argc, const char* const* argv)
     ArgParser argParser(this);
     bool result = argParser.parseClientArgs(args(), argc, argv);
 
-    if (!result || args().m_shouldExit) {
+    if (!result) {
         m_bye(kExitArgs);
+    }
+    else if (args().m_shouldExit) {
+        m_bye(kExitSuccess);
     }
     else {
         // save server address
@@ -134,7 +145,8 @@ ClientApp::help()
            << "an IPv6 address is required when also specifying a port number and \n"
            << "optional otherwise. The default port number is " << kDefaultPort << ".\n";
 
-    LOG((CLOG_PRINT "%s", buffer.str().c_str()));
+    std::cout << buffer.str();
+    std::cout.flush();
 }
 
 const char*
@@ -193,38 +205,24 @@ ClientApp::updateStatus(const String& msg)
 void
 ClientApp::resetRestartTimeout()
 {
-    // retry time can nolonger be changed
-    //s_retryTime = 0.0;
+    m_restartTimeout = kRetryTimeMin;
 }
 
 
 double
 ClientApp::nextRestartTimeout()
 {
-    // retry at a constant rate (Issue 52)
-    return RETRY_TIME;
-
-    /*
-    // choose next restart timeout.  we start with rapid retries
-    // then slow down.
-    if (s_retryTime < 1.0) {
-    s_retryTime = 1.0;
-    }
-    else if (s_retryTime < 3.0) {
-    s_retryTime = 3.0;
-    }
-    else {
-    s_retryTime = 5.0;
-    }
-    return s_retryTime;
-    */
+    double retryTime = m_restartTimeout;
+    m_restartTimeout = (std::min)(kRetryTimeMax, m_restartTimeout * kRetryBackoffMultiplier);
+    return retryTime;
 }
 
 
 void
 ClientApp::handleScreenError(const Event&, void*)
 {
-    LOG((CLOG_CRIT "error on screen"));
+    m_inputFailure = true;
+    LOG((CLOG_CRIT "native input unavailable; stopping sharing until explicitly started"));
     m_events->addEvent(Event(Event::kQuit));
 }
 
@@ -300,6 +298,10 @@ ClientApp::handleClientFailed(const Event& e, void*)
     updateStatus(String("Failed to connect to server: ") + info->m_what);
     if (!args().m_restartable || !info->m_retry) {
         LOG((CLOG_ERR "failed to connect to server: %s", info->m_what.c_str()));
+        if (!info->m_retry) {
+            m_permanentFailure = true;
+            LOG((CLOG_ERR "automatic reconnect disabled for this permanent error; check peer versions and restart after correcting the configuration"));
+        }
         m_events->addEvent(Event(Event::kQuit));
     }
     else {
@@ -338,6 +340,7 @@ ClientApp::openClient(const String& name, const NetworkAddress& address,
         args());
 
     try {
+        client->enableTopologySnapshot();
         m_events->adoptHandler(
             m_events->forClient().connected(),
             client->getEventTarget(),
@@ -369,9 +372,10 @@ ClientApp::closeClient(Client* client)
         return;
     }
 
-    m_events->removeHandler(m_events->forClient().connected(), client);
-    m_events->removeHandler(m_events->forClient().connectionFailed(), client);
-    m_events->removeHandler(m_events->forClient().disconnected(), client);
+    void* eventTarget = client->getEventTarget();
+    m_events->removeHandler(m_events->forClient().connected(), eventTarget);
+    m_events->removeHandler(m_events->forClient().connectionFailed(), eventTarget);
+    m_events->removeHandler(m_events->forClient().disconnected(), eventTarget);
     delete client;
 }
 
@@ -385,10 +389,18 @@ ClientApp::foregroundStartup(int argc, char** argv)
 }
 
 bool
-ClientApp::startClient()
+ClientApp::prepareClient()
 {
     double retryTime;
     barrier::Screen* clientScreen = NULL;
+    const auto cleanupPreparation = [this, &clientScreen] {
+        // A failed factory leaves a local screen; a later backend failure
+        // leaves an adopted client/screen pair. Release each exactly once,
+        // keeping the screen alive until its client has been destroyed.
+        if (clientScreen != m_clientScreen) closeClientScreen(clientScreen);
+        stopClient();
+        clientScreen = NULL;
+    };
     try {
         if (m_clientScreen == NULL) {
             clientScreen = openClientScreen();
@@ -398,29 +410,38 @@ ClientApp::startClient()
             LOG((CLOG_NOTE "started client"));
         }
 
-        m_client->connect();
-
+        if (!argsBase().m_serviceStandby &&
+            !m_clientScreen->prepareInputBackend()) {
+            LOG((CLOG_WARN
+                "local input backend is not ready yet; waiting for it to recover"));
+        }
         updateStatus();
         return true;
     }
+    catch (const XInputUnavailable& e) {
+        LOG((CLOG_CRIT "native input unavailable: %s", e.what()));
+        m_inputFailure = true;
+        cleanupPreparation();
+        return false;
+    }
     catch (XScreenUnavailable& e) {
         LOG((CLOG_WARN "secondary screen unavailable: %s", e.what()));
-        closeClientScreen(clientScreen);
+        cleanupPreparation();
         updateStatus(String("secondary screen unavailable: ") + e.what());
         retryTime = e.getRetryTime();
     }
     catch (XScreenOpenFailure& e) {
         LOG((CLOG_CRIT "failed to start client: %s", e.what()));
-        closeClientScreen(clientScreen);
+        cleanupPreparation();
         return false;
     }
     catch (XBase& e) {
         LOG((CLOG_CRIT "failed to start client: %s", e.what()));
-        closeClientScreen(clientScreen);
+        cleanupPreparation();
         return false;
     }
 
-    if (args().m_restartable) {
+    if (args().m_restartable && !argsBase().m_serviceStandby) {
         scheduleClientRestart(retryTime);
         return true;
     }
@@ -428,6 +449,39 @@ ClientApp::startClient()
         // don't try again
         return false;
     }
+}
+
+bool
+ClientApp::activatePreparedClient()
+{
+    if (m_client == NULL || m_clientScreen == NULL) {
+        LOG((CLOG_CRIT "cannot activate an unprepared client"));
+        return false;
+    }
+
+    try {
+        m_client->connect();
+        updateStatus();
+        return true;
+    }
+    catch (XBase& e) {
+        LOG((CLOG_CRIT "failed to activate client data plane: %s", e.what()));
+        return false;
+    }
+}
+
+bool
+ClientApp::startClient()
+{
+    if (!prepareClient()) {
+        return false;
+    }
+
+    // A transient screen-open failure may have installed a normal-mode retry.
+    if (m_client == NULL || m_clientScreen == NULL) {
+        return true;
+    }
+    return activatePreparedClient();
 }
 
 
@@ -444,12 +498,23 @@ ClientApp::stopClient()
 int
 ClientApp::mainLoop()
 {
+    m_permanentFailure = false;
+    m_inputFailure = false;
     // create socket multiplexer.  this must happen after daemonization
     // on unix because threads evaporate across a fork().
     setSocketMultiplexer(std::make_unique<SocketMultiplexer>());
 
-    // start client, etc
-    appUtil().startNode();
+    if (argsBase().m_serviceStandby) {
+        LOG((CLOG_INFO
+            "preparing client in service standby without connecting to the peer"));
+        if (!prepareClient() || m_client == NULL || m_clientScreen == NULL) {
+            stopClient();
+            return m_inputFailure ? kExitInputUnavailable : kExitFailed;
+        }
+    }
+    else {
+        appUtil().startNode();
+    }
 
     // init ipc client after node start, since create a new screen wipes out
     // the event queue (the screen ctors call adoptBuffer).
@@ -473,7 +538,28 @@ ClientApp::mainLoop()
 
     runCocoaApp();
 #else
-    m_events->loop();
+    int result = kExitSuccess;
+    bool runActiveLoop = true;
+    if (argsBase().m_serviceStandby) {
+        std::uint64_t activationNonce = 0;
+        if (!waitForServiceActivation(activationNonce)) {
+            runActiveLoop = false;
+        }
+        else {
+            if (!m_clientScreen->prepareInputBackend()) {
+                LOG((CLOG_INFO
+                    "Windows input helper activation is pending; active readiness will wait for it"));
+            }
+            if (!activatePreparedClient() ||
+                !sendIpcServiceActivated(activationNonce)) {
+                result = kExitFailed;
+                runActiveLoop = false;
+            }
+        }
+    }
+    if (runActiveLoop) {
+        m_events->loop();
+    }
 #endif
 
     DAEMON_RUNNING(false);
@@ -488,7 +574,14 @@ ClientApp::mainLoop()
         cleanupIpcClient();
     }
 
-    return kExitSuccess;
+    if (m_inputFailure) {
+        return kExitInputUnavailable;
+    }
+#if defined(MAC_OS_X_VERSION_10_7)
+    return m_permanentFailure ? kExitIncompatible : kExitSuccess;
+#else
+    return m_permanentFailure ? kExitIncompatible : result;
+#endif
 }
 
 static
@@ -516,7 +609,15 @@ int
 ClientApp::runInner(int argc, char** argv, ILogOutputter* outputter, StartupFunc startup)
 {
     // general initialization
-    m_serverAddress = new NetworkAddress;
+    std::unique_ptr<NetworkAddress> serverAddress(new NetworkAddress);
+    m_serverAddress = serverAddress.get();
+    const auto releaseRunState = barrier::finally([this]() {
+        stopClient();
+        delete m_taskBarReceiver;
+        m_taskBarReceiver = NULL;
+        m_serverAddress = NULL;
+    });
+
     argsBase().m_exename = ArgParser::parse_exename(argv[0]);
 
     // install caller's output filter
@@ -524,26 +625,7 @@ ClientApp::runInner(int argc, char** argv, ILogOutputter* outputter, StartupFunc
         CLOG->insert(outputter);
     }
 
-    int result;
-    try
-    {
-        // run
-        result = startup(argc, argv);
-    }
-    catch (...)
-    {
-        if (m_taskBarReceiver)
-        {
-            // done with task bar receiver
-            delete m_taskBarReceiver;
-        }
-
-        delete m_serverAddress;
-
-        throw;
-    }
-
-    return result;
+    return startup(argc, argv);
 }
 
 void
@@ -553,6 +635,43 @@ ClientApp::startNode()
     // we shouldn't retry.
     LOG((CLOG_DEBUG1 "starting client"));
     if (!startClient()) {
-        m_bye(kExitFailed);
+        stopClient();
+        m_bye(m_inputFailure ? kExitInputUnavailable : kExitFailed);
     }
+}
+
+bool
+ClientApp::ipcInputReady() const
+{
+    return m_clientScreen != NULL && m_clientScreen->canEnter();
+}
+
+std::uint64_t
+ClientApp::ipcInputGeneration() const
+{
+    return m_clientScreen == NULL ? 0 : m_clientScreen->inputGeneration();
+}
+
+std::string
+ClientApp::ipcInputDesktopName() const
+{
+    return m_clientScreen == NULL ? std::string() :
+        m_clientScreen->inputDesktopName();
+}
+
+bool
+ClientApp::ipcStandbyInputProbe(std::uint64_t& inputGeneration,
+                                std::string& desktopName) const
+{
+    inputGeneration = 0;
+    desktopName.clear();
+    if (m_clientScreen == NULL ||
+        !m_clientScreen->probeInputBackend(desktopName)) {
+        return false;
+    }
+
+    // The fresh post-activation challenge cannot reuse this probe because it
+    // is nonce-bound and switches to the real desktop-helper generation.
+    inputGeneration = 1;
+    return true;
 }

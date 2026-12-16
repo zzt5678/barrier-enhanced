@@ -17,6 +17,8 @@
  */
 
 #include "HotkeyDialog.h"
+#include "DialogPresentation.h"
+#include <QEvent>
 
 #include <QtCore>
 #include <QtGui>
@@ -27,8 +29,21 @@ HotkeyDialog::HotkeyDialog (QWidget* parent, Hotkey& hotkey) :
     m_Hotkey(hotkey)
 {
     setupUi(this);
+    DialogPresentation::fit(this, QSize(500, 170));
+    layout()->setContentsMargins(20, 20, 20, 20);
+    layout()->setSpacing(12);
 
-    m_pKeySequenceWidgetHotkey->setText(m_Hotkey.text());
+    m_pKeySequenceWidgetHotkey->setKeySequence(m_Hotkey.keySequence());
+}
+
+void HotkeyDialog::changeEvent(QEvent* event)
+{
+    if (event->type() == QEvent::LanguageChange) {
+        const QString sequenceText = m_pKeySequenceWidgetHotkey->text();
+        retranslateUi(this);
+        m_pKeySequenceWidgetHotkey->setText(sequenceText);
+    }
+    QDialog::changeEvent(event);
 }
 
 void HotkeyDialog::accept()

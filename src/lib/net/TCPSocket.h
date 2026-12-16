@@ -24,18 +24,24 @@
 #include "mt/CondVar.h"
 #include "mt/Mutex.h"
 #include "arch/IArchNetwork.h"
+#include "base/Stopwatch.h"
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 
 class Mutex;
 class Thread;
 class IEventQueue;
 class SocketMultiplexer;
+class IpcPeerAuthenticator;
 
 //! TCP data socket
 /*!
 A data socket using TCP.
 */
 class TCPSocket : public IDataSocket {
+    friend class IpcPeerAuthenticator;
+
 public:
     TCPSocket(IEventQueue* events, SocketMultiplexer* socketMultiplexer, IArchNetwork::EAddressFamily family);
     TCPSocket(IEventQueue* events, SocketMultiplexer* socketMultiplexer, ArchSocket socket);
@@ -49,18 +55,32 @@ public:
     // IStream overrides
     virtual UInt32        read(void* buffer, UInt32 n);
     virtual void        write(const void* buffer, UInt32 n);
+    virtual void        writeLowPriority(const void* buffer, UInt32 n);
     virtual void        flush();
     virtual void        shutdownInput();
     virtual void        shutdownOutput();
     virtual bool        isReady() const;
     virtual bool        isFatal() const;
     virtual UInt32        getSize() const;
+    virtual UInt32        getBufferedOutputSize() const;
+    virtual std::uint64_t getOutputBytesWritten() const;
+    virtual std::uint64_t getInputBytesReceived() const;
 
     // IDataSocket overrides
     virtual void        connect(const NetworkAddress&);
 
 
     virtual std::unique_ptr<ISocketMultiplexerJob> newJob();
+
+#if defined(BARRIER_TEST_ENV)
+    MultiplexerJobStatus testServiceConnected(ISocketMultiplexerJob* job,
+                                              bool read,
+                                              bool write,
+                                              bool error)
+    {
+        return serviceConnected(job, read, write, error);
+    }
+#endif
 
 protected:
     enum EJobResult {
@@ -73,6 +93,11 @@ protected:
     IEventQueue*        getEvents() { return m_events; }
     virtual EJobResult    doRead();
     virtual EJobResult    doWrite();
+    virtual size_t        readSocketNoLock(void* buffer, size_t size);
+    virtual bool hasPendingInputNoLock() { return false; }
+
+    static constexpr size_t kReadCallbackByteBudget = 64 * 1024;
+    static constexpr double kReadCallbackTimeBudget = 0.002;
 
     void removeJob();
     void setJob(std::unique_ptr<ISocketMultiplexerJob>&& job);
@@ -84,16 +109,29 @@ protected:
     Mutex&                getMutex() { return m_mutex; }
 
     void                sendEvent(Event::Type);
-    void                discardWrittenData(int bytesWrote);
+    void                discardWrittenData(StreamBuffer& outputBuffer, int bytesWrote);
+    void                writeToBuffer(StreamBuffer& outputBuffer, const void* buffer, UInt32 n);
+    bool                queueInputOrDisconnectNoLock(const void* buffer, UInt32 n);
+    size_t              getInputReadSizeNoLock(size_t maxReadSize) const;
+    UInt32              getOutputWriteSizeNoLock(const StreamBuffer& outputBuffer) const;
+    bool                canReadInputNoLock() const;
+    void                disconnectSocketNoLock(bool notifyInputShutdown,
+                                               bool notifyOutputError = false);
 
 private:
     void                init();
+    bool                hasBufferedOutputNoLock() const;
+    bool                hasHighPriorityOutputNoLock() const;
 
     void                sendConnectionFailedEvent(const char*);
     void                onConnected();
     void                onInputShutdown();
     void                onOutputShutdown();
     void                onDisconnected();
+    bool                canQueueOutputNoLock(bool lowPriority, UInt32 n) const;
+    bool                shouldResumeInputNoLock(UInt32 previousSize) const;
+    void                noteQueuedBytes(bool lowPriority, UInt32 n);
+    void                logOutputWindowStatsIfNeeded();
 
     MultiplexerJobStatus serviceConnecting(ISocketMultiplexerJob*, bool, bool, bool);
     MultiplexerJobStatus serviceConnected(ISocketMultiplexerJob*, bool, bool, bool);
@@ -105,10 +143,20 @@ protected:
     IEventQueue*        m_events;
     StreamBuffer        m_inputBuffer;
     StreamBuffer        m_outputBuffer;
+    StreamBuffer        m_lowPriorityOutputBuffer;
 
 private:
     Mutex                m_mutex;
     ArchSocket            m_socket;
     CondVar<bool>        m_flushed;
     SocketMultiplexer*    m_socketMultiplexer;
+    Stopwatch            m_outputStatsWindow;
+    UInt32               m_windowHighPriorityWrites;
+    UInt32               m_windowLowPriorityWrites;
+    UInt32               m_windowHighPriorityBytes;
+    UInt32               m_windowLowPriorityBytes;
+    UInt32               m_windowMaxHighPriorityBuffered;
+    UInt32               m_windowMaxLowPriorityBuffered;
+    std::uint64_t        m_outputBytesWritten;
+    std::uint64_t        m_inputBytesReceived;
 };

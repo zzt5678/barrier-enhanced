@@ -36,8 +36,4 @@ protected:
     // OSXClipboardAnyTextConverter overrides
     virtual std::string doFromIClipboard(const std::string&) const;
     virtual std::string doToIClipboard(const std::string&) const;
-
-    // generic encoding converter
-    static std::string convertString(const std::string& data, CFStringEncoding fromEncoding,
-                                     CFStringEncoding toEncoding);
 };

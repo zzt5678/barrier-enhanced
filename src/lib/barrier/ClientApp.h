@@ -19,6 +19,7 @@
 #pragma once
 
 #include "barrier/App.h"
+#include <atomic>
 
 namespace barrier { class Screen; }
 class Event;
@@ -63,20 +64,32 @@ public:
     void handleClientConnected(const Event&, void*);
     void handleClientFailed(const Event& e, void*);
     void handleClientDisconnected(const Event&, void*);
-    Client* openClient(const String& name, const NetworkAddress& address,
+    virtual Client* openClient(const String& name, const NetworkAddress& address,
                 barrier::Screen* screen);
     void closeClient(Client* client);
+    bool prepareClient();
+    bool activatePreparedClient();
     bool startClient();
     void stopClient();
     int mainLoop();
     void startNode();
+    bool ipcInputReady() const override;
+    std::uint64_t ipcInputGeneration() const override;
+    std::string ipcInputDesktopName() const override;
+    bool ipcStandbyInputProbe(std::uint64_t& inputGeneration,
+                              std::string& desktopName) const override;
 
     static ClientApp& instance() { return (ClientApp&)App::instance(); }
 
     Client* getClientPtr() { return m_client; }
 
 private:
+    friend class ClientAppTestAccess;
+
     Client*            m_client;
     barrier::Screen*m_clientScreen;
     NetworkAddress*    m_serverAddress;
+    double             m_restartTimeout;
+    bool               m_permanentFailure = false;
+    std::atomic<bool>  m_inputFailure{false};
 };

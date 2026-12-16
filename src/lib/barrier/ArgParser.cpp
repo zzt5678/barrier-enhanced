@@ -149,6 +149,11 @@ ArgParser::parseMSWindowsArg(ArgsBase& argsBase, const int& argc, const char* co
     else if (isArg(i, argc, argv, NULL, "--stop-on-desk-switch")) {
         argsBase.m_stopOnDeskSwitch = true;
     }
+    else if (isArg(i, argc, argv, NULL, "--service-standby")) {
+        // Internal watchdog handoff mode. Daemon command validation rejects
+        // this flag from GUI requests and the watchdog appends it locally.
+        argsBase.m_serviceStandby = true;
+    }
     else {
         // option not supported here
         return false;
@@ -261,13 +266,6 @@ ArgParser::parseGenericArgs(int argc, const char* const* argv, int& i)
     else if (isArg(i, argc, argv, NULL, "--enable-drag-drop")) {
         bool useDragDrop = true;
 
-#ifdef WINAPI_XWINDOWS
-
-        useDragDrop = false;
-        LOG((CLOG_INFO "ignoring --enable-drag-drop, not supported on linux."));
-
-#endif
-
 #ifdef WINAPI_MSWINDOWS
 
         if (!IsWindowsVistaOrGreater()) {
@@ -279,6 +277,15 @@ ArgParser::parseGenericArgs(int argc, const char* const* argv, int& i)
         if (useDragDrop) {
             argsBase().m_enableDragDrop = true;
         }
+    }
+    else if (isArg(i, argc, argv, NULL, "--game-mode")) {
+        argsBase().m_gameMode = true;
+    }
+    else if (isArg(i, argc, argv, NULL, "--low-latency-mode")) {
+        argsBase().m_lowLatencyMode = true;
+    }
+    else if (isArg(i, argc, argv, NULL, "--nested-remote-mode")) {
+        argsBase().m_nestedRemoteMode = true;
     }
     else if (isArg(i, argc, argv, NULL, "--drop-dir")) {
         argsBase().m_dropTarget = argv[++i];

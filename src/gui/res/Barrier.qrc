@@ -2,11 +2,30 @@
     <qresource prefix="/res">
         <file>icons/16x16/barrier-connected.png</file>
         <file>icons/16x16/barrier-disconnected.png</file>
+        <file>icons/16x16/weave-connected.png</file>
+        <file>icons/16x16/weave-disconnected.png</file>
         <file>icons/64x64/video-display.png</file>
         <file>icons/64x64/user-trash.png</file>
         <file>icons/16x16/warning.png</file>
         <file>icons/256x256/barrier.ico</file>
+        <file>icons/256x256/weave.png</file>
         <file>image/about.png</file>
+        <file>image/device-display.png</file>
+        <file>icons/platform/ubuntu.svg</file>
+        <file>icons/platform/windows.svg</file>
+        <file>icons/platform/macos.svg</file>
+        <file>icons/platform/DEVICON-LICENSE</file>
+        <file>icons/platform/SOURCES.md</file>
+        <file>icons/workspace/devices.png</file>
+        <file>icons/workspace/devices.svg</file>
+        <file>icons/workspace/transfers.png</file>
+        <file>icons/workspace/transfers.svg</file>
+        <file>icons/workspace/settings.png</file>
+        <file>icons/workspace/settings.svg</file>
+        <file>icons/workspace/folder.png</file>
+        <file>icons/workspace/folder.svg</file>
+        <file>icons/workspace/COPYRIGHT</file>
+        <file>icons/workspace/trash.png</file>
         <file>lang/gui_ar.qm</file>
         <file>lang/gui_bg-BG.qm</file>
         <file>lang/gui_ca-AD.qm</file>
@@ -54,9 +73,13 @@
         <file>image/spinning-wheel.gif</file>
         <file>icons/16x16/padlock.png</file>
         <file>icons/16x16/barrier-transfering.png</file>
+        <file>icons/16x16/weave-transfering.png</file>
         <file>icons/32x32/barrier-connected-mask.png</file>
         <file>icons/32x32/barrier-disconnected-mask.png</file>
         <file>icons/32x32/barrier-transfering-mask.png</file>
+        <file>icons/32x32/weave-connected-mask.png</file>
+        <file>icons/32x32/weave-disconnected-mask.png</file>
+        <file>icons/32x32/weave-transfering-mask.png</file>
         <file>styles/dark.qss</file>
     </qresource>
 </RCC>

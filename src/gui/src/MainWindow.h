@@ -26,7 +26,8 @@
 #include <QSystemTrayIcon>
 #include <QSettings>
 #include <QProcess>
-#include <QThread>
+#include <QElapsedTimer>
+#include <QTimer>
 
 #include "ui_MainWindowBase.h"
 
@@ -36,6 +37,8 @@
 #include "IpcClient.h"
 #include "Ipc.h"
 #include "LogWindow.h"
+#include "RuntimeTopologyAdapter.h"
+#include "DevicePlatformCatalog.h"
 
 #include <QMutex>
 
@@ -44,22 +47,24 @@ class QMenu;
 class QLineEdit;
 class QGroupBox;
 class QPushButton;
-class QTextEdit;
 class QComboBox;
 class QTabWidget;
 class QCheckBox;
 class QRadioButton;
 class QTemporaryFile;
 class QMessageBox;
-class QAbstractButton;
+class QResizeEvent;
 
 class LogDialog;
 class QBarrierApplication;
 class SetupWizard;
 class ZeroconfService;
-class DataDownloader;
-class CommandProcess;
 class SslCertificate;
+class ActionBus;
+class WorkflowStore;
+class WorkflowHubDialog;
+class CommandPaletteDialog;
+class WorkspaceDashboard;
 
 class MainWindow : public QMainWindow, public Ui::MainWindowBase
 {
@@ -101,6 +106,7 @@ class MainWindow : public QMainWindow, public Ui::MainWindowBase
         QString address();
         QString appPath(const QString& name);
         void open();
+        void activateFromSecondaryInstance();
         VersionChecker& versionChecker() { return m_VersionChecker; }
         QString getScreenName();
         ServerConfig& serverConfig() { return m_ServerConfig; }
@@ -130,10 +136,14 @@ public slots:
         void stopBarrier();
         void logOutput();
         void logError();
-        void bonjourInstallFinished();
         void showLogWindow();
+        void showWorkflowHub();
+        void showCommandPalette();
+        void handleWorkflowNotification(const QString& title, const QString& body);
+        void updateWorkflowIndicators();
 
     protected:
+        bool eventFilter(QObject* watched, QEvent* event) override;
         QSettings& settings() { return m_Settings; }
         AppConfig& appConfig() { return *m_AppConfig; }
         QProcess* barrierProcess() { return m_pBarrier; }
@@ -146,29 +156,53 @@ public slots:
         void setIcon(qBarrierState state);
         void setBarrierState(qBarrierState state);
         bool clientArgs(QStringList& args, QString& app);
-        bool serverArgs(QStringList& args, QString& app);
+        bool serverArgs(QStringList& args, QString& app, QString& configForLog);
+#if defined(Q_OS_WIN)
+        bool persistServiceServerConfig(QString& configForLog);
+#endif
         void setStatus(const QString& status);
         void updateFromLogLine(const QString& line);
+        void processLogLine(const QString& line);
+        void consumeLogChunk(const QString& text, QString* pendingBuffer, bool flushPartialLine);
+        void flushPendingProcessLogs();
         QString getIPAddresses();
         void stopService();
         void stopDesktop();
+        void terminateDuplicateDesktopProcesses(const QString& app);
+        void closeEvent(QCloseEvent* event);
+        void resizeEvent(QResizeEvent* event);
         void changeEvent(QEvent* event);
         bool event(QEvent* event);
         void retranslateMenuBar();
+        void retranslateDashboard();
+        void updateDashboardLayout(int viewportWidth);
+        void updateControlBarMargins();
 #if defined(Q_OS_WIN)
         bool isServiceRunning(QString name);
 #else
         bool isServiceRunning();
 #endif
         bool isBonjourRunning();
-        void downloadBonjour();
+        void openBonjourInstallationGuide();
         void promptAutoConfig();
         void checkConnected(const QString& line);
         void checkFingerprint(const QString& line);
         void restartBarrier();
+        void resetRestartBackoff();
+        void scheduleAutoRestart();
+        void quitApplication();
         void proofreadInfo();
         void windowStateChanged();
         void updateSSLFingerprint();
+        void refreshControlState();
+        void showControlCenter();
+        void updateWorkflowPeerHint();
+        void updateOverviewCards();
+        void updateWorkspaceDashboard();
+        RuntimeTopologyFallback configuredTopologyFallback(const RuntimeTopologyFallback* launched = nullptr);
+        void pollRuntimeTopology();
+        void updateTopologyPolling();
+        void clearRuntimeTopology();
 
     private:
         QSettings& m_Settings;
@@ -186,18 +220,49 @@ public slots:
         QMenu* m_pMenuBarrier;
         QMenu* m_pMenuHelp;
         ZeroconfService* m_pZeroconfService;
-        DataDownloader* m_pDataDownloader;
-        QMessageBox* m_DownloadMessageBox;
-        QAbstractButton* m_pCancelButton;
         QMutex m_UpdateZeroconfMutex;
         bool m_SuppressAutoConfigWarning;
-        CommandProcess* m_BonjourInstall;
         bool m_SuppressEmptyServerWarning;
         qRuningState m_ExpectedRunningState;
         QMutex m_StopDesktopMutex;
         SslCertificate* m_pSslCertificate;
         QStringList m_PendingClientNames;
         LogWindow *m_pLogWindow;
+        WorkflowStore* m_pWorkflowStore;
+        ActionBus* m_pActionBus;
+        WorkflowHubDialog* m_pWorkflowHubDialog;
+        CommandPaletteDialog* m_pCommandPaletteDialog;
+        QAction* m_pActionWorkflowHub;
+        QAction* m_pActionCommandPalette;
+        QString m_PendingStdOutLog;
+        QString m_PendingStdErrLog;
+        QTimer m_RestartTimer;
+        QString m_waitingAddress;
+        bool m_clientRetrying = false;
+        QTimer m_ServiceStopAckTimer;
+        QElapsedTimer m_ProcessLifetime;
+        int m_UnexpectedExitCount;
+        bool m_AllowApplicationQuit;
+        bool m_ExplicitServiceQuitPending;
+        quint64 m_PendingServiceStopRequestId;
+        bool m_WindowGeometryInitialized;
+        bool m_DashboardSingleColumn;
+        WorkspaceDashboard* m_workspaceDashboard = nullptr;
+        QTimer m_TopologyTimer;
+        RuntimeTopologyAdapter m_runtimeTopology;
+        DevicePlatformCatalog m_devicePlatforms;
+        weave::topology::ProcessIdentity m_expectedTopologyProcess;
+        weave::topology::Snapshot m_runtimeSnapshot;
+        weave::topology::ReadStatus m_topologyReadStatus = weave::topology::ReadStatus::Missing;
+        RuntimeTopologyFallback m_launchTopologyFallback;
+        bool m_hasLaunchTopologyFallback = false;
+        int m_launchClipboardSharing = -1;
+        int m_effectiveClipboard = -1;
+        bool m_clipboardFollowFocus = false;
+        bool m_clipboardReadStalled = false;
+        int m_excludedDevices = 0;
+        bool m_topologyReadsAllowed = true;
+        QString m_topologyDiagnostic;
 
         bool m_fingerprint_expanded = false;
 
@@ -205,7 +270,11 @@ private slots:
     void on_m_pCheckBoxAutoConfig_toggled(bool checked);
     void on_m_pComboServerList_currentIndexChanged(QString );
     void on_m_pButtonReload_clicked();
-    void installBonjour();
+    void on_m_pCheckBoxEnableDragDrop_clicked(bool checked);
+    void on_m_pCheckBoxGameMode_clicked(bool checked);
+    void handleServiceStopAcknowledged(quint64 requestId,
+                                       quint64 commandGeneration);
+    void handleServiceStopTimeout();
 
 };
 

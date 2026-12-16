@@ -63,6 +63,12 @@ StreamFilter::write(const void* buffer, UInt32 n)
 }
 
 void
+StreamFilter::writeLowPriority(const void* buffer, UInt32 n)
+{
+    getStream()->writeLowPriority(buffer, n);
+}
+
+void
 StreamFilter::flush()
 {
     getStream()->flush();
@@ -78,6 +84,12 @@ void
 StreamFilter::shutdownOutput()
 {
     getStream()->shutdownOutput();
+}
+
+void
+StreamFilter::setInputPaused(bool paused)
+{
+    getStream()->setInputPaused(paused);
 }
 
 void*
@@ -96,6 +108,24 @@ UInt32
 StreamFilter::getSize() const
 {
     return getStream()->getSize();
+}
+
+UInt32
+StreamFilter::getBufferedOutputSize() const
+{
+    return getStream()->getBufferedOutputSize();
+}
+
+std::uint64_t
+StreamFilter::getOutputBytesWritten() const
+{
+    return getStream()->getOutputBytesWritten();
+}
+
+std::uint64_t
+StreamFilter::getInputBytesReceived() const
+{
+    return getStream()->getInputBytesReceived();
 }
 
 barrier::IStream*

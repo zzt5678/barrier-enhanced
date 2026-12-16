@@ -1338,8 +1338,8 @@ XWindowsUtil::getWindowProperty(Display* display, Window window,
 {
     assert(display != NULL);
 
-    Atom actualType;
-    int actualDatumSize;
+    Atom actualType = None;
+    int actualDatumSize = 0;
 
     // ignore errors.  XGetWindowProperty() will report failure.
     XWindowsUtil::ErrorLock lock(display);
@@ -1378,7 +1378,9 @@ XWindowsUtil::getWindowProperty(Display* display, Window window,
             break;
 
         case 32:
-            numBytes = 4 * numItems;
+            // Xlib returns native long slots even when the X11 property
+            // has 32-bit elements. The offset still counts protocol words.
+            numBytes = sizeof(long) * numItems;
             offset  += numItems;
             break;
         }
@@ -1424,13 +1426,16 @@ XWindowsUtil::setWindowProperty(Display* display, Window window,
                 Atom property, const void* vdata, UInt32 size,
                 Atom type, SInt32 format)
 {
-    const UInt32 length       = 4 * XMaxRequestSize(display);
     const unsigned char* data = static_cast<const unsigned char*>(vdata);
+    if (format != 8 && format != 16 && format != 32) return false;
     UInt32 datumSize    = static_cast<UInt32>(format / 8);
     // format 32 on 64bit systems is 8 bytes not 4.
     if (format == 32) {
-        datumSize = sizeof(Atom);
+        datumSize = sizeof(long);
     }
+    if (size % datumSize != 0) return false;
+    // Leave room for the request header and never split one native slot.
+    const UInt32 length = (3 * XMaxRequestSize(display) / datumSize) * datumSize;
 
     // save errors
     bool error = false;
@@ -1695,20 +1700,6 @@ std::string XWindowsUtil::atomsToString(Display* display, const Atom* atom, UInt
     return msg;
 }
 
-void XWindowsUtil::convertAtomProperty(std::string& data)
-{
-    // as best i can tell, 64-bit systems don't pack Atoms into properties
-    // as 32-bit numbers but rather as the 64-bit numbers they are.  that
-    // seems wrong but we have to cope.  sometimes we'll get a list of
-    // atoms that's 8*n+4 bytes long, missing the trailing 4 bytes which
-    // should all be 0.  since we're going to reference the Atoms as
-    // 64-bit numbers we have to ensure the last number is a full 64 bits.
-    if (sizeof(Atom) != 4 && ((data.size() / 4) & 1) != 0) {
-        UInt32 zero = 0;
-        data.append(reinterpret_cast<char*>(&zero), sizeof(zero));
-    }
-}
-
 void XWindowsUtil::appendAtomData(std::string& data, Atom atom)
 {
     data.append(reinterpret_cast<char*>(&atom), sizeof(Atom));
@@ -1752,37 +1743,43 @@ XWindowsUtil::initKeyMaps()
 // XWindowsUtil::ErrorLock
 //
 
-XWindowsUtil::ErrorLock*    XWindowsUtil::ErrorLock::s_top = NULL;
+std::recursive_mutex XWindowsUtil::ErrorLock::s_processMutex;
+XWindowsUtil::ErrorLock* XWindowsUtil::ErrorLock::s_top = NULL;
 
 XWindowsUtil::ErrorLock::ErrorLock(Display* display) :
-    m_display(display)
+    m_display(display),
+    m_processLock(s_processMutex)
 {
     install(&XWindowsUtil::ErrorLock::ignoreHandler, NULL);
 }
 
 XWindowsUtil::ErrorLock::ErrorLock(Display* display, bool* flag) :
-    m_display(display)
+    m_display(display),
+    m_processLock(s_processMutex)
 {
     install(&XWindowsUtil::ErrorLock::saveHandler, flag);
 }
 
 XWindowsUtil::ErrorLock::ErrorLock(Display* display,
                 ErrorHandler handler, void* data) :
-    m_display(display)
+    m_display(display),
+    m_processLock(s_processMutex)
 {
     install(handler, data);
 }
 
 XWindowsUtil::ErrorLock::~ErrorLock()
 {
+    assert(s_top == this);
+
     // make sure everything finishes before uninstalling handler
     if (m_display != NULL) {
         XSync(m_display, False);
     }
 
-    // restore old handler
-    XSetErrorHandler(m_oldXHandler);
+    // Publish the previous live context before restoring an internal handler.
     s_top = m_next;
+    XSetErrorHandler(m_oldXHandler);
 }
 
 void
@@ -1793,18 +1790,26 @@ XWindowsUtil::ErrorLock::install(ErrorHandler handler, void* data)
         XSync(m_display, False);
     }
 
-    // install handler
+    // Publish a valid context before exposing the process-global handler.
     m_handler     = handler;
     m_userData    = data;
-    m_oldXHandler = XSetErrorHandler(
-                                &XWindowsUtil::ErrorLock::internalHandler);
     m_next        = s_top;
     s_top         = this;
+    m_oldXHandler = XSetErrorHandler(
+                                &XWindowsUtil::ErrorLock::internalHandler);
 }
 
 int
 XWindowsUtil::ErrorLock::internalHandler(Display* display, XErrorEvent* event)
 {
+    // Xlib's error handler is process-global. A foreign Xlib thread must not
+    // consume the active scope's handler or wait while Xlib holds its locks.
+    std::unique_lock<std::recursive_mutex> processLock(
+        s_processMutex, std::try_to_lock);
+    if (!processLock.owns_lock()) {
+        return 0;
+    }
+
     if (s_top != NULL && s_top->m_handler != NULL) {
         s_top->m_handler(display, event, s_top->m_userData);
     }

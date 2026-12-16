@@ -16,7 +16,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 cmake_minimum_required (VERSION 3.16)
-project (barrier C CXX)
+project (weave C CXX)
 
 option (BARRIER_BUILD_GUI "Build the GUI" ON)
 option (BARRIER_BUILD_INSTALLER "Build the installer" ON)
@@ -30,12 +30,17 @@ set (CMAKE_CXX_STANDARD_REQUIRED ON)
 set (CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set (CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
-if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
-    add_definitions (-DNDEBUG)
-endif()
+add_compile_definitions($<$<NOT:$<CONFIG:Debug>>:NDEBUG>)
 
 include (cmake/Version.cmake)
 include (cmake/Package.cmake)
+include (cmake/ProductIdentity.cmake.in)
+
+file (MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/src/lib/common")
+configure_file (
+    "${CMAKE_CURRENT_SOURCE_DIR}/res/ProductIdentity.h.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/src/lib/common/ProductIdentity.h"
+    @ONLY)
 
 # TODO: Find out why we need these, and remove them
 if (COMMAND cmake_policy)
@@ -134,21 +139,20 @@ if (UNIX)
         find_package (CURL)
         if (CURL_FOUND)
             set (HAVE_LIBCURL 1)
-            include_directories(${CURL_INCLUDE_DIRS})
-            # Use system curl shared lib on Linux (xdev-usr has only static lib with many missing deps).
-            if (UNIX AND NOT APPLE)
-                list (APPEND libs curl brotlicommon brotlidec brotlienc ssh2 ssl crypto gssapi_krb5 ldap lber z pthread idn2 nghttp2 rtmp zstd psl ssh2 ssl crypto)
-                link_directories("/usr/lib/x86_64-linux-gnu")
-            else()
-                list (APPEND libs ${CURL_LIBRARIES})
-            endif()
+            # Carry includes and link requirements from the selected toolchain.
+            # Do not substitute libraries from the build host's architecture.
+            list (APPEND libs CURL::libcurl)
         else()
             message (WARNING "libcurl not found; Unix internet helpers will be built in disabled mode")
         endif()
     endif()
 
     if (APPLE)
-        set (CMAKE_CXX_FLAGS "--sysroot ${CMAKE_OSX_SYSROOT} ${CMAKE_CXX_FLAGS} -DGTEST_USE_OWN_TR1_TUPLE=1")
+        if (CMAKE_OSX_SYSROOT)
+            set (CMAKE_CXX_FLAGS "--sysroot ${CMAKE_OSX_SYSROOT} ${CMAKE_CXX_FLAGS} -DGTEST_USE_OWN_TR1_TUPLE=1")
+        else()
+            set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -DGTEST_USE_OWN_TR1_TUPLE=1")
+        endif()
 
         find_library (lib_ScreenSaver ScreenSaver)
         find_library (lib_IOKit IOKit)
@@ -203,6 +207,7 @@ if (UNIX)
         check_include_files ("${XKBlib};X11/extensions/XKBstr.h" HAVE_X11_EXTENSIONS_XKBSTR_H)
         check_include_files ("X11/extensions/XKB.h" HAVE_XKB_EXTENSION)
         check_include_files ("X11/extensions/XTest.h" HAVE_X11_EXTENSIONS_XTEST_H)
+        check_include_files ("X11/extensions/Xfixes.h" HAVE_X11_EXTENSIONS_XFIXES_H)
         check_include_files ("${XKBlib}" HAVE_X11_XKBLIB_H)
         check_include_files ("X11/extensions/XInput2.h" HAVE_XI2)
         check_include_files ("dns_sd.h" HAVE_DNSSD)
@@ -231,6 +236,7 @@ if (UNIX)
         check_library_exists ("Xinerama" XineramaQueryExtension "${CMAKE_SOURCE_DIR}/extlibs" HAVE_Xinerama)
         check_library_exists ("Xi" XISelectEvents "${CMAKE_SOURCE_DIR}/extlibs" HAVE_Xi)
         check_library_exists ("Xrandr" XRRQueryExtension "${CMAKE_SOURCE_DIR}/extlibs" HAVE_Xrandr)
+        check_library_exists ("Xfixes;X11" XFixesQueryExtension "${CMAKE_SOURCE_DIR}/extlibs" HAVE_Xfixes)
 
         if (HAVE_ICE)
 
@@ -269,6 +275,11 @@ if (UNIX)
             list (APPEND libs Xrandr)
         endif()
 
+        if (HAVE_X11_EXTENSIONS_XFIXES_H AND HAVE_Xfixes)
+            set (HAVE_XFIXES 1)
+            list (APPEND libs Xfixes)
+        endif()
+
         # this was outside of the linux scope,
         # not sure why, moving it back inside.
         if (HAVE_Xi)
@@ -304,6 +315,11 @@ if (UNIX)
     endif()
 
 elseif (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
+    if (MSVC)
+        # Source strings are UTF-8 regardless of the Windows system code page.
+        set (CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /utf-8")
+        set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /utf-8")
+    endif()
     set (CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /MP /D _BIND_TO_CURRENT_VCLIBS_VERSION=1")
     set (CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /MD /O2 /Ob2")
 
@@ -324,7 +340,18 @@ endif()
 include_directories("${CMAKE_SOURCE_DIR}/ext/lodepng")
 include_directories("${CMAKE_SOURCE_DIR}")
 include_directories(BEFORE "${CMAKE_SOURCE_DIR}/extincludes")
-link_directories("${CMAKE_SOURCE_DIR}/extlibs" "/usr/lib/x86_64-linux-gnu")
+set (BARRIER_LINK_DIRECTORIES)
+if (EXISTS "${CMAKE_SOURCE_DIR}/extlibs")
+    list (APPEND BARRIER_LINK_DIRECTORIES "${CMAKE_SOURCE_DIR}/extlibs")
+endif()
+if (APPLE)
+    if (BARRIER_LINK_DIRECTORIES)
+        link_directories(${BARRIER_LINK_DIRECTORIES})
+    endif()
+else()
+    list (APPEND BARRIER_LINK_DIRECTORIES "/usr/lib/x86_64-linux-gnu")
+    link_directories(${BARRIER_LINK_DIRECTORIES})
+endif()
 
 #
 # OpenSSL
@@ -332,6 +359,7 @@ link_directories("${CMAKE_SOURCE_DIR}/extlibs" "/usr/lib/x86_64-linux-gnu")
 if (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
     find_package(OpenSSL 1.1.1 QUIET)
     if (OpenSSL_FOUND)
+        include_directories(BEFORE SYSTEM ${OPENSSL_INCLUDE_DIR})
         set(OPENSSL_LIBS OpenSSL::SSL OpenSSL::Crypto)
         message(STATUS "Using system OpenSSL: ${OPENSSL_VERSION}")
     else()
@@ -422,12 +450,12 @@ if (${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
     set (CMAKE_INSTALL_RPATH "@loader_path/../Libraries;@loader_path/../Frameworks")
     set (BARRIER_BUNDLE_SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/dist/macos/bundle)
     set (BARRIER_BUNDLE_DIR ${CMAKE_BINARY_DIR}/bundle)
-    set (BARRIER_BUNDLE_APP_DIR ${BARRIER_BUNDLE_DIR}/Barrier.app)
+    set (BARRIER_BUNDLE_APP_DIR ${BARRIER_BUNDLE_DIR}/Weave.app)
     set (BARRIER_BUNDLE_BINARY_DIR ${BARRIER_BUNDLE_APP_DIR}/Contents/MacOS)
 
     configure_files (${BARRIER_BUNDLE_SOURCE_DIR} ${BARRIER_BUNDLE_DIR})
 
-    add_custom_target(Barrier_MacOS ALL
+    add_custom_target(Weave_MacOS ALL
                       bash build_dist.sh
                       DEPENDS barrier barriers barrierc
                       WORKING_DIRECTORY ${BARRIER_BUNDLE_DIR})
@@ -438,6 +466,15 @@ endif()
 #
 if (${CMAKE_SYSTEM_NAME} MATCHES "Windows")
         set (BARRIER_WIX_VERSION "${BARRIER_VERSION_MAJOR}.${BARRIER_VERSION_MINOR}.${BARRIER_VERSION_PATCH}")
+        set (WEAVE_VC_REDIST_MAJOR_VERSION 14)
+        if (MSVC AND MSVC_VERSION GREATER_EQUAL 1900)
+            math (EXPR WEAVE_VC_REDIST_MINOR_VERSION "${MSVC_VERSION} - 1900")
+            set (WEAVE_VC_REDIST_MIN_VERSION
+                 "14.${WEAVE_VC_REDIST_MINOR_VERSION}.0.0")
+        else()
+            set (WEAVE_VC_REDIST_MINOR_VERSION 40)
+            set (WEAVE_VC_REDIST_MIN_VERSION "14.40.0.0")
+        endif()
         message (STATUS "Configuring the wix installer")
         configure_files (${CMAKE_CURRENT_SOURCE_DIR}/dist/wix ${CMAKE_BINARY_DIR}/installer-wix)
         message (STATUS "Configuring the inno installer")
@@ -449,12 +486,8 @@ endif()
 #
 if (${CMAKE_SYSTEM_NAME} MATCHES "Linux")
     configure_files (${CMAKE_CURRENT_SOURCE_DIR}/dist/rpm ${CMAKE_BINARY_DIR}/rpm)
-    install(FILES res/barrier.svg DESTINATION share/icons/hicolor/scalable/apps)
-    if("${VERSION_MAJOR}" STREQUAL "2")
-        install(FILES res/barrier2.desktop DESTINATION share/applications)
-    else()
-        install(FILES res/barrier.desktop DESTINATION share/applications)
-    endif()
+    install(FILES res/barrier.svg DESTINATION share/icons/hicolor/scalable/apps RENAME weave.svg)
+    install(FILES res/barrier.desktop DESTINATION share/applications RENAME weave.desktop)
 endif()
 
 else()
@@ -463,6 +496,55 @@ endif()
 
 if (BARRIER_BUILD_TESTS)
     enable_testing()
+
+    set (WEAVE_PRODUCT_IDENTITY_TEST_DIR
+         "${CMAKE_CURRENT_BINARY_DIR}/product-identity-golden")
+    file (MAKE_DIRECTORY "${WEAVE_PRODUCT_IDENTITY_TEST_DIR}")
+    configure_file (
+        "${CMAKE_CURRENT_SOURCE_DIR}/dist/inno/barrier.iss.in"
+        "${WEAVE_PRODUCT_IDENTITY_TEST_DIR}/weave.iss"
+        @ONLY)
+    add_test (
+        NAME product_identity_golden
+        COMMAND ${CMAKE_COMMAND}
+            -DPRODUCT_IDENTITY_HEADER=${CMAKE_CURRENT_BINARY_DIR}/src/lib/common/ProductIdentity.h
+            -DINNO_SCRIPT=${WEAVE_PRODUCT_IDENTITY_TEST_DIR}/weave.iss
+            -DBINARY_ROOT=${CMAKE_CURRENT_BINARY_DIR}
+            -DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
+            -DBUILD_VERSION=${BARRIER_VERSION}
+            -DBUILD_VERSION_STRING=${BARRIER_VERSION_STRING}
+            -DBUILD_VERSION_STAGE=${BARRIER_VERSION_STAGE}
+            -DBUILD_VERSION_TAG=${BARRIER_VERSION_TAG}
+            -DBUILD_REVISION=${BARRIER_REVISION}
+            -DGIT_BINARY=${GIT_BINARY}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/src/test/ProductIdentityGoldenTest.cmake.in)
+    add_test (
+        NAME windows_release_policy
+        COMMAND ${CMAKE_COMMAND}
+            -DSOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsReleasePolicyTest.cmake.in)
 endif()
 
 add_subdirectory (src)
+
+if (BARRIER_BUILD_TESTS)
+    set (WEAVE_VERSION_TEST_TARGETS barrierc barriers)
+    if (WIN32)
+        list (APPEND WEAVE_VERSION_TEST_TARGETS barrierd)
+    endif()
+    if (BARRIER_BUILD_GUI)
+        list (APPEND WEAVE_VERSION_TEST_TARGETS barrier)
+    endif()
+
+    foreach (version_target IN LISTS WEAVE_VERSION_TEST_TARGETS)
+        add_test (
+            NAME ${version_target}_version_identity
+            COMMAND ${CMAKE_COMMAND}
+                -DPRODUCT_BINARY=$<TARGET_FILE:${version_target}>
+                -DEXPECTED_BUILD_ID=${BARRIER_VERSION}+${BARRIER_REVISION}.${BARRIER_BUILD_DATE}
+                -DEXPECTED_PROTOCOL=1.13
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/src/test/ProductVersionCommandTest.cmake.in)
+        set_tests_properties (${version_target}_version_identity
+                              PROPERTIES TIMEOUT 5)
+    endforeach()
+endif()

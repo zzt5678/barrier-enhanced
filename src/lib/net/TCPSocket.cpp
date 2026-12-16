@@ -33,15 +33,28 @@
 #include <cstdlib>
 #include <memory>
 
-// Increased from 1MB to 4MB for better throughput on large clipboard transfers
-static const std::size_t MAX_INPUT_BUFFER_SIZE = 4 * 1024 * 1024;
+static const std::size_t MAX_INPUT_BUFFER_SIZE = 32 * 1024 * 1024;
+static const std::size_t kResumeInputBufferSize = MAX_INPUT_BUFFER_SIZE / 2;
+static const UInt32 kMaxHighPriorityOutputBufferSize = 16 * 1024 * 1024;
+static const UInt32 kMaxLowPriorityOutputBufferSize = 8 * 1024 * 1024;
+static const UInt32 kMaxTotalOutputBufferSize = 24 * 1024 * 1024;
+static const UInt32 kLowPriorityWriteWindowSize = 128 * 1024;
 
 TCPSocket::TCPSocket(IEventQueue* events, SocketMultiplexer* socketMultiplexer, IArchNetwork::EAddressFamily family) :
     IDataSocket(events),
     m_events(events),
     m_mutex(),
     m_flushed(&m_mutex, true),
-    m_socketMultiplexer(socketMultiplexer)
+    m_socketMultiplexer(socketMultiplexer),
+    m_outputStatsWindow(true),
+    m_windowHighPriorityWrites(0),
+    m_windowLowPriorityWrites(0),
+    m_windowHighPriorityBytes(0),
+    m_windowLowPriorityBytes(0),
+    m_windowMaxHighPriorityBuffered(0),
+    m_windowMaxLowPriorityBuffered(0),
+    m_outputBytesWritten(0),
+    m_inputBytesReceived(0)
 {
     try {
         m_socket = ARCH->newSocket(family, IArchNetwork::kSTREAM);
@@ -61,7 +74,16 @@ TCPSocket::TCPSocket(IEventQueue* events, SocketMultiplexer* socketMultiplexer, 
     m_mutex(),
     m_socket(socket),
     m_flushed(&m_mutex, true),
-    m_socketMultiplexer(socketMultiplexer)
+    m_socketMultiplexer(socketMultiplexer),
+    m_outputStatsWindow(true),
+    m_windowHighPriorityWrites(0),
+    m_windowLowPriorityWrites(0),
+    m_windowHighPriorityBytes(0),
+    m_windowLowPriorityBytes(0),
+    m_windowMaxHighPriorityBuffered(0),
+    m_windowMaxLowPriorityBuffered(0),
+    m_outputBytesWritten(0),
+    m_inputBytesReceived(0)
 {
     assert(m_socket != NULL);
 
@@ -137,20 +159,32 @@ UInt32
 TCPSocket::read(void* buffer, UInt32 n)
 {
     // copy data directly from our input buffer
-    Lock lock(&m_mutex);
-    UInt32 size = m_inputBuffer.getSize();
-    if (n > size) {
-        n = size;
-    }
-    if (buffer != NULL && n != 0) {
-        memcpy(buffer, m_inputBuffer.peek(n), n);
-    }
-    m_inputBuffer.pop(n);
+    std::unique_ptr<ISocketMultiplexerJob> job;
+    {
+        Lock lock(&m_mutex);
+        UInt32 size = m_inputBuffer.getSize();
+        const UInt32 previousSize = size;
+        if (n > size) {
+            n = size;
+        }
+        if (buffer != NULL && n != 0) {
+            memcpy(buffer, m_inputBuffer.peek(n), n);
+        }
+        m_inputBuffer.pop(n);
 
-    // if no more data and we cannot read or write then send disconnected
-    if (n > 0 && m_inputBuffer.getSize() == 0 && !m_readable && !m_writable) {
-        sendEvent(m_events->forISocket().disconnected());
-        m_connected = false;
+        // if no more data and we cannot read or write then send disconnected
+        if (n > 0 && m_inputBuffer.getSize() == 0 && !m_readable && !m_writable) {
+            sendEvent(m_events->forISocket().disconnected());
+            m_connected = false;
+        }
+
+        if (shouldResumeInputNoLock(previousSize)) {
+            job = newJob();
+        }
+    }
+
+    if (job) {
+        setJob(std::move(job));
     }
 
     return n;
@@ -159,7 +193,22 @@ TCPSocket::read(void* buffer, UInt32 n)
 void
 TCPSocket::write(const void* buffer, UInt32 n)
 {
-    bool wasEmpty;
+    writeToBuffer(m_outputBuffer, buffer, n);
+}
+
+void
+TCPSocket::writeLowPriority(const void* buffer, UInt32 n)
+{
+    // Raw byte priority cannot preserve message boundaries across partial
+    // writes.  Use the primary FIFO so reliable data is never interleaved or
+    // silently discarded when the low-priority budget is exhausted.
+    writeToBuffer(m_outputBuffer, buffer, n);
+}
+
+void
+TCPSocket::writeToBuffer(StreamBuffer& outputBuffer, const void* buffer, UInt32 n)
+{
+    std::unique_ptr<ISocketMultiplexerJob> job;
     {
         Lock lock(&m_mutex);
 
@@ -174,17 +223,48 @@ TCPSocket::write(const void* buffer, UInt32 n)
             return;
         }
 
+        const bool lowPriority = (&outputBuffer == &m_lowPriorityOutputBuffer);
+        if (!canQueueOutputNoLock(lowPriority, n)) {
+            if (lowPriority) {
+                LOG((CLOG_WARN
+                    "socket low-priority output backlog exceeded; dropping %u bytes "
+                    "without disconnecting (high=%u low=%u total=%u)",
+                    n,
+                    m_outputBuffer.getSize(),
+                    m_lowPriorityOutputBuffer.getSize(),
+                    m_outputBuffer.getSize() + m_lowPriorityOutputBuffer.getSize()));
+                return;
+            }
+
+            LOG((CLOG_WARN
+                "socket output backlog exceeded; dropping connection before buffering %u %s-priority bytes "
+                "(high=%u low=%u total=%u)",
+                n,
+                lowPriority ? "low" : "high",
+                m_outputBuffer.getSize(),
+                m_lowPriorityOutputBuffer.getSize(),
+                m_outputBuffer.getSize() + m_lowPriorityOutputBuffer.getSize()));
+            onDisconnected();
+            sendEvent(m_events->forIStream().outputError());
+            sendEvent(m_events->forISocket().disconnected());
+            return;
+        }
+
         // copy data to the output buffer
-        wasEmpty = (m_outputBuffer.getSize() == 0);
-        m_outputBuffer.write(buffer, n);
+        const bool wasEmpty = !hasBufferedOutputNoLock();
+        outputBuffer.write(buffer, n);
+        noteQueuedBytes(lowPriority, n);
 
         // there's data to write
         m_flushed = false;
+        if (wasEmpty) {
+            job = newJob();
+        }
     }
 
     // make sure we're waiting to write
-    if (wasEmpty) {
-        setJob(newJob());
+    if (job) {
+        setJob(std::move(job));
     }
 }
 
@@ -200,7 +280,8 @@ TCPSocket::flush()
 void
 TCPSocket::shutdownInput()
 {
-    bool useNewJob = false;
+    bool updateJob = false;
+    std::unique_ptr<ISocketMultiplexerJob> job;
     {
         Lock lock(&m_mutex);
 
@@ -216,18 +297,20 @@ TCPSocket::shutdownInput()
         if (m_readable) {
             sendEvent(m_events->forIStream().inputShutdown());
             onInputShutdown();
-            useNewJob = true;
+            updateJob = true;
+            job = newJob();
         }
     }
-    if (useNewJob) {
-        setJob(newJob());
+    if (updateJob) {
+        setJob(std::move(job));
     }
 }
 
 void
 TCPSocket::shutdownOutput()
 {
-    bool useNewJob = false;
+    bool updateJob = false;
+    std::unique_ptr<ISocketMultiplexerJob> job;
     {
         Lock lock(&m_mutex);
 
@@ -243,11 +326,12 @@ TCPSocket::shutdownOutput()
         if (m_writable) {
             sendEvent(m_events->forIStream().outputShutdown());
             onOutputShutdown();
-            useNewJob = true;
+            updateJob = true;
+            job = newJob();
         }
     }
-    if (useNewJob) {
-        setJob(newJob());
+    if (updateJob) {
+        setJob(std::move(job));
     }
 }
 
@@ -273,9 +357,31 @@ TCPSocket::getSize() const
     return m_inputBuffer.getSize();
 }
 
+UInt32
+TCPSocket::getBufferedOutputSize() const
+{
+    Lock lock(&m_mutex);
+    return m_outputBuffer.getSize() + m_lowPriorityOutputBuffer.getSize();
+}
+
+std::uint64_t
+TCPSocket::getOutputBytesWritten() const
+{
+    Lock lock(&m_mutex);
+    return m_outputBytesWritten;
+}
+
+std::uint64_t
+TCPSocket::getInputBytesReceived() const
+{
+    Lock lock(&m_mutex);
+    return m_inputBytesReceived;
+}
+
 void
 TCPSocket::connect(const NetworkAddress& addr)
 {
+    std::unique_ptr<ISocketMultiplexerJob> job;
     {
         Lock lock(&m_mutex);
 
@@ -294,12 +400,13 @@ TCPSocket::connect(const NetworkAddress& addr)
                 // connection is in progress
                 m_writable = true;
             }
+            job = newJob();
         }
         catch (XArchNetwork& e) {
             throw XSocketConnect(e.what());
         }
     }
-    setJob(newJob());
+    setJob(std::move(job));
 }
 
 void
@@ -331,46 +438,127 @@ TCPSocket::init()
 TCPSocket::EJobResult
 TCPSocket::doRead()
 {
-    // Increased from 4096 to 65536 for better throughput on large transfers
-    // (e.g., clipboard images). This reduces syscall overhead.
-    UInt8 buffer[65536];
-    size_t bytesRead = 0;
-
-    bytesRead = ARCH->readSocket(m_socket, buffer, sizeof(buffer));
-
-    if (bytesRead > 0) {
-        bool wasEmpty = (m_inputBuffer.getSize() == 0);
-
-        // slurp up as much as possible
-        do {
-            m_inputBuffer.write(buffer, (UInt32)bytesRead);
-
-            if (m_inputBuffer.getSize() > MAX_INPUT_BUFFER_SIZE) {
-                break;
-            }
-
-            bytesRead = ARCH->readSocket(m_socket, buffer, sizeof(buffer));
-        } while (bytesRead > 0);
-
-        // send input ready if input buffer was empty
-        if (wasEmpty) {
-            sendEvent(m_events->forIStream().inputReady());
-        }
-    }
-    else {
-        // remote write end of stream hungup.  our input side
-        // has therefore shutdown but don't flush our buffer
-        // since there's still data to be read.
-        sendEvent(m_events->forIStream().inputShutdown());
-        if (!m_writable && m_inputBuffer.getSize() == 0) {
-            sendEvent(m_events->forISocket().disconnected());
-            m_connected = false;
-        }
-        m_readable = false;
+    if (!canReadInputNoLock()) {
+        LOG((CLOG_DEBUG1 "socket input backlog full; pausing reads until buffered input is drained"));
         return kNew;
     }
 
-    return kRetry;
+    // Increased from 4096 to 65536 for better throughput on large transfers
+    // (e.g., clipboard images). This reduces syscall overhead.
+    UInt8 buffer[65536];
+    const bool wasEmpty = (m_inputBuffer.getSize() == 0);
+    bool readAny = false;
+    size_t servicedBytes = 0;
+    const double readStarted = ARCH->time();
+
+    while (true) {
+        const size_t readSize = getInputReadSizeNoLock(
+            (std::min)(sizeof(buffer), kReadCallbackByteBudget - servicedBytes));
+        if (readSize == 0) {
+            LOG((CLOG_DEBUG1 "socket input backlog full; pausing reads until buffered input is drained"));
+            if (readAny && wasEmpty) {
+                sendEvent(m_events->forIStream().inputReady());
+            }
+            return kNew;
+        }
+
+        size_t bytesRead = 0;
+        try {
+            bytesRead = readSocketNoLock(buffer, readSize);
+        }
+        catch (XArchNetworkInterrupted& e) {
+            // A non-blocking read can race with the readiness notification.
+            // Preserve any bytes already drained in this pass and keep the
+            // connection open; zero is reserved for an orderly EOF.
+            if (readAny && wasEmpty) {
+                sendEvent(m_events->forIStream().inputReady());
+            }
+            LOG((CLOG_DEBUG2 "socket read temporarily unavailable: %s", e.what()));
+            return kRetry;
+        }
+
+        if (bytesRead == 0) {
+            // Deliver buffered data before forwarding shutdown. Filters use
+            // this ordering to drain the last complete packet before EOF.
+            LOG((CLOG_DEBUG1 "socket peer closed its write side"));
+            if (readAny && wasEmpty) {
+                sendEvent(m_events->forIStream().inputReady());
+            }
+            sendEvent(m_events->forIStream().inputShutdown());
+            if (!m_writable && m_inputBuffer.getSize() == 0) {
+                sendEvent(m_events->forISocket().disconnected());
+                m_connected = false;
+            }
+            m_readable = false;
+            return kNew;
+        }
+
+        if (!queueInputOrDisconnectNoLock(buffer, static_cast<UInt32>(bytesRead))) {
+            return kNew;
+        }
+        readAny = true;
+        servicedBytes += bytesRead;
+
+        if (!canReadInputNoLock() || servicedBytes >= kReadCallbackByteBudget ||
+            ARCH->time() - readStarted >= kReadCallbackTimeBudget) {
+            if (wasEmpty) {
+                sendEvent(m_events->forIStream().inputReady());
+            }
+            return kNew;
+        }
+    }
+}
+
+size_t
+TCPSocket::readSocketNoLock(void* buffer, size_t size)
+{
+    return ARCH->readSocket(m_socket, buffer, size);
+}
+
+bool
+TCPSocket::queueInputOrDisconnectNoLock(const void* buffer, UInt32 n)
+{
+    const UInt32 currentSize = m_inputBuffer.getSize();
+    if (n > MAX_INPUT_BUFFER_SIZE ||
+        currentSize > MAX_INPUT_BUFFER_SIZE - n) {
+        LOG((CLOG_WARN
+            "socket input backlog exceeded; dropping connection before buffering %u bytes "
+            "(input=%u limit=%u)",
+            n,
+            currentSize,
+            static_cast<UInt32>(MAX_INPUT_BUFFER_SIZE)));
+        onDisconnected();
+        sendEvent(m_events->forIStream().inputShutdown());
+        sendEvent(m_events->forISocket().disconnected());
+        return false;
+    }
+
+    m_inputBuffer.write(buffer, n);
+    m_inputBytesReceived += static_cast<std::uint64_t>(n);
+    return true;
+}
+
+size_t
+TCPSocket::getInputReadSizeNoLock(size_t maxReadSize) const
+{
+    const size_t currentSize = m_inputBuffer.getSize();
+    if (currentSize >= MAX_INPUT_BUFFER_SIZE) {
+        return 0;
+    }
+
+    const size_t remainingSize = MAX_INPUT_BUFFER_SIZE - currentSize;
+    return remainingSize < maxReadSize ? remainingSize : maxReadSize;
+}
+
+UInt32
+TCPSocket::getOutputWriteSizeNoLock(const StreamBuffer& outputBuffer) const
+{
+    UInt32 bufferSize = outputBuffer.getSize();
+    if (&outputBuffer == &m_lowPriorityOutputBuffer &&
+        bufferSize > kLowPriorityWriteWindowSize) {
+        bufferSize = kLowPriorityWriteWindowSize;
+    }
+    return bufferSize;
 }
 
 TCPSocket::EJobResult
@@ -380,12 +568,26 @@ TCPSocket::doWrite()
     UInt32 bufferSize = 0;
     int bytesWrote = 0;
 
-    bufferSize = m_outputBuffer.getSize();
-    const void* buffer = m_outputBuffer.peek(bufferSize);
+    StreamBuffer* outputBuffer = nullptr;
+    if (m_outputBuffer.getSize() > 0) {
+        outputBuffer = &m_outputBuffer;
+    }
+    else if (m_lowPriorityOutputBuffer.getSize() > 0) {
+        outputBuffer = &m_lowPriorityOutputBuffer;
+    }
+    else {
+        return kRetry;
+    }
+
+    bufferSize = getOutputWriteSizeNoLock(*outputBuffer);
+    if (bufferSize == 0) {
+        return kRetry;
+    }
+    const void* buffer = outputBuffer->peek(bufferSize);
     bytesWrote = (UInt32)ARCH->writeSocket(m_socket, buffer, bufferSize);
 
     if (bytesWrote > 0) {
-        discardWrittenData(bytesWrote);
+        discardWrittenData(*outputBuffer, bytesWrote);
         return kNew;
     }
 
@@ -434,14 +636,16 @@ std::unique_ptr<ISocketMultiplexerJob> TCPSocket::newJob()
                     m_socket, m_readable, m_writable);
     }
     else {
-        auto writable = m_writable && (m_outputBuffer.getSize() > 0);
-        if (!(m_readable || writable)) {
+        auto writable = m_writable && hasBufferedOutputNoLock();
+        auto readable = m_readable && canReadInputNoLock();
+        if (!(readable || writable)) {
             return {};
         }
         return std::make_unique<TSocketMultiplexerMethodJob>(
                     [this](auto j, auto r, auto w, auto e)
                     { return serviceConnected(j, r, w, e); },
-                    m_socket, m_readable, writable);
+                    m_socket, readable, writable, -1.0,
+                    readable && hasPendingInputNoLock());
     }
 }
 
@@ -460,10 +664,15 @@ TCPSocket::sendEvent(Event::Type type)
 }
 
 void
-TCPSocket::discardWrittenData(int bytesWrote)
+TCPSocket::discardWrittenData(StreamBuffer& outputBuffer, int bytesWrote)
 {
-    m_outputBuffer.pop(bytesWrote);
-    if (m_outputBuffer.getSize() == 0) {
+    if (bytesWrote <= 0) {
+        return;
+    }
+    outputBuffer.pop(bytesWrote);
+    m_outputBytesWritten += static_cast<std::uint64_t>(bytesWrote);
+    if (!hasBufferedOutputNoLock()) {
+        logOutputWindowStatsIfNeeded();
         sendEvent(m_events->forIStream().outputFlushed());
         m_flushed = true;
         m_flushed.broadcast();
@@ -489,11 +698,25 @@ void
 TCPSocket::onOutputShutdown()
 {
     m_outputBuffer.pop(m_outputBuffer.getSize());
+    m_lowPriorityOutputBuffer.pop(m_lowPriorityOutputBuffer.getSize());
     m_writable = false;
 
     // we're now flushed
     m_flushed = true;
     m_flushed.broadcast();
+}
+
+bool
+TCPSocket::hasBufferedOutputNoLock() const
+{
+    return hasHighPriorityOutputNoLock() ||
+           (m_lowPriorityOutputBuffer.getSize() > 0);
+}
+
+bool
+TCPSocket::hasHighPriorityOutputNoLock() const
+{
+    return (m_outputBuffer.getSize() > 0);
 }
 
 void
@@ -503,6 +726,133 @@ TCPSocket::onDisconnected()
     onInputShutdown();
     onOutputShutdown();
     m_connected = false;
+}
+
+void
+TCPSocket::disconnectSocketNoLock(bool notifyInputShutdown, bool notifyOutputError)
+{
+    const bool wasConnected = m_connected;
+    const bool wasReadable = m_readable;
+    const bool wasWritable = m_writable;
+
+    if (notifyInputShutdown && wasReadable) {
+        sendEvent(m_events->forIStream().inputShutdown());
+    }
+    if (notifyOutputError && wasWritable) {
+        sendEvent(m_events->forIStream().outputError());
+    }
+    if (wasConnected || wasReadable || wasWritable) {
+        sendEvent(m_events->forISocket().disconnected());
+    }
+
+    onDisconnected();
+
+    if (m_socket != NULL) {
+        ArchSocket socket = m_socket;
+        m_socket = NULL;
+        try {
+            ARCH->closeSocket(socket);
+        }
+        catch (XArchNetwork& e) {
+            LOG((CLOG_WARN "error closing socket: %s", e.what()));
+        }
+    }
+}
+
+bool
+TCPSocket::canQueueOutputNoLock(bool lowPriority, UInt32 n) const
+{
+    const UInt32 highSize = m_outputBuffer.getSize();
+    const UInt32 lowSize = m_lowPriorityOutputBuffer.getSize();
+    const UInt32 totalSize = highSize + lowSize;
+
+    if (n > kMaxTotalOutputBufferSize || totalSize > kMaxTotalOutputBufferSize - n) {
+        return false;
+    }
+
+    if (lowPriority) {
+        return n <= kMaxLowPriorityOutputBufferSize &&
+            lowSize <= kMaxLowPriorityOutputBufferSize - n;
+    }
+
+    return n <= kMaxHighPriorityOutputBufferSize &&
+        highSize <= kMaxHighPriorityOutputBufferSize - n;
+}
+
+bool
+TCPSocket::canReadInputNoLock() const
+{
+    return m_inputBuffer.getSize() < MAX_INPUT_BUFFER_SIZE;
+}
+
+bool
+TCPSocket::shouldResumeInputNoLock(UInt32 previousSize) const
+{
+    return m_readable &&
+        // Detect the low-watermark crossing even when packets drain in 4 KiB reads.
+        previousSize > kResumeInputBufferSize &&
+        m_inputBuffer.getSize() <= kResumeInputBufferSize;
+}
+
+void
+TCPSocket::noteQueuedBytes(bool lowPriority, UInt32 n)
+{
+    if (lowPriority) {
+        ++m_windowLowPriorityWrites;
+        m_windowLowPriorityBytes += n;
+        const UInt32 buffered = m_lowPriorityOutputBuffer.getSize();
+        if (buffered > m_windowMaxLowPriorityBuffered) {
+            m_windowMaxLowPriorityBuffered = buffered;
+            if (buffered >= 256 * 1024) {
+                LOG((CLOG_DEBUG1 "low-priority output backlog=%u bytes", buffered));
+            }
+        }
+    }
+    else {
+        ++m_windowHighPriorityWrites;
+        m_windowHighPriorityBytes += n;
+        const UInt32 buffered = m_outputBuffer.getSize();
+        if (buffered > m_windowMaxHighPriorityBuffered) {
+            m_windowMaxHighPriorityBuffered = buffered;
+        }
+    }
+}
+
+void
+TCPSocket::logOutputWindowStatsIfNeeded()
+{
+    const bool hadLowPriorityTraffic =
+        (m_windowLowPriorityWrites > 0 || m_windowLowPriorityBytes > 0);
+    const bool hadMeaningfulHighPriorityTraffic =
+        (m_windowHighPriorityWrites > 32 || m_windowHighPriorityBytes > 16 * 1024);
+    if (!(hadLowPriorityTraffic || hadMeaningfulHighPriorityTraffic)) {
+        m_outputStatsWindow.reset();
+        m_windowHighPriorityWrites = 0;
+        m_windowLowPriorityWrites = 0;
+        m_windowHighPriorityBytes = 0;
+        m_windowLowPriorityBytes = 0;
+        m_windowMaxHighPriorityBuffered = 0;
+        m_windowMaxLowPriorityBuffered = 0;
+        return;
+    }
+
+    LOG((CLOG_DEBUG1
+        "socket output window: high writes=%u bytes=%u maxBuffered=%u, low writes=%u bytes=%u maxBuffered=%u, window=%.3fs",
+        m_windowHighPriorityWrites,
+        m_windowHighPriorityBytes,
+        m_windowMaxHighPriorityBuffered,
+        m_windowLowPriorityWrites,
+        m_windowLowPriorityBytes,
+        m_windowMaxLowPriorityBuffered,
+        m_outputStatsWindow.getTime()));
+
+    m_outputStatsWindow.reset();
+    m_windowHighPriorityWrites = 0;
+    m_windowLowPriorityWrites = 0;
+    m_windowHighPriorityBytes = 0;
+    m_windowLowPriorityBytes = 0;
+    m_windowMaxHighPriorityBuffered = 0;
+    m_windowMaxLowPriorityBuffered = 0;
 }
 
 MultiplexerJobStatus TCPSocket::serviceConnecting(ISocketMultiplexerJob* job, bool, bool write, bool error)
@@ -581,6 +931,10 @@ MultiplexerJobStatus TCPSocket::serviceConnected(ISocketMultiplexerJob* job,
             sendEvent(m_events->forISocket().disconnected());
             writeResult = kNew;
         }
+        catch (XArchNetworkTimedOut& e) {
+            LOG((CLOG_DEBUG1 "timed out writing socket, retrying: %s", e.what()));
+            writeResult = kRetry;
+        }
         catch (XArchNetwork& e) {
             // other write error
             LOG((CLOG_WARN "error writing socket: %s", e.what()));
@@ -601,9 +955,20 @@ MultiplexerJobStatus TCPSocket::serviceConnected(ISocketMultiplexerJob* job,
             onDisconnected();
             readResult = kNew;
         }
+        catch (XArchNetworkInterrupted& e) {
+            LOG((CLOG_DEBUG1 "interrupted reading socket: %s", e.what()));
+            readResult = kRetry;
+        }
+        catch (XArchNetworkTimedOut& e) {
+            LOG((CLOG_DEBUG1 "timed out reading socket, retrying: %s", e.what()));
+            readResult = kRetry;
+        }
         catch (XArchNetwork& e) {
-            // ignore other read error
             LOG((CLOG_WARN "error reading socket: %s", e.what()));
+            onDisconnected();
+            sendEvent(m_events->forIStream().inputShutdown());
+            sendEvent(m_events->forISocket().disconnected());
+            readResult = kNew;
         }
     }
 

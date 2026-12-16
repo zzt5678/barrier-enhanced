@@ -17,13 +17,16 @@
  */
 
 #include "platform/XWindowsClipboard.h"
+#include "barrier/RemoteFileClipboard.h"
 
 #include "platform/XWindowsClipboardTextConverter.h"
 #include "platform/XWindowsClipboardUCS2Converter.h"
 #include "platform/XWindowsClipboardUTF8Converter.h"
 #include "platform/XWindowsClipboardHTMLConverter.h"
 #include "platform/XWindowsClipboardBMPConverter.h"
+#include "platform/XWindowsClipboardFileListConverter.h"
 #include "platform/XWindowsClipboardPNGConverter.h"
+#include "platform/XWindowsClipboardURIListFileConverter.h"
 #include "platform/XWindowsClipboardURIListPNGConverter.h"
 #include "platform/XWindowsUtil.h"
 #include "mt/Thread.h"
@@ -34,14 +37,108 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cctype>
+#include <map>
+#include <vector>
 #include <X11/Xatom.h>
+
+namespace {
+
+bool shouldStoreConvertedClipboardData(IClipboard::EFormat format,
+                                       const std::string& converted,
+                                       const std::string& raw)
+{
+    switch (format) {
+    case IClipboard::kPNG:
+    case IClipboard::kBitmap:
+    case IClipboard::kHTML:
+        return !converted.empty();
+
+    case IClipboard::kText:
+    default:
+        return !converted.empty() || raw.empty();
+    }
+}
+
+std::string trimClipboardText(std::string text)
+{
+    size_t start = 0;
+    while (start < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[start])) != 0) {
+        ++start;
+    }
+
+    size_t end = text.size();
+    while (end > start &&
+           std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
+        --end;
+    }
+
+    return text.substr(start, end - start);
+}
+
+bool looksLikeImagePathOrUri(const std::string& text)
+{
+    std::string value = trimClipboardText(text);
+    if (value.empty()) {
+        return false;
+    }
+
+    const char* extensions[] = {
+        ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tif", ".tiff", ".webp"
+    };
+
+    std::string lower = value;
+    for (size_t i = 0; i < lower.size(); ++i) {
+        lower[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(lower[i])));
+    }
+
+    for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]); ++i) {
+        const std::string extension = extensions[i];
+        if (lower.size() >= extension.size() &&
+            lower.compare(lower.size() - extension.size(), extension.size(), extension) == 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool looksLikePngPayload(const std::string& data)
+{
+    return data.size() >= 8 &&
+           static_cast<unsigned char>(data[0]) == 0x89u &&
+           data[1] == 'P' && data[2] == 'N' && data[3] == 'G' &&
+           data[4] == '\r' && data[5] == '\n' &&
+           static_cast<unsigned char>(data[6]) == 0x1au &&
+           data[7] == '\n';
+}
+
+bool isTextUriListTarget(Display* display, Atom atom)
+{
+    return atom == XInternAtom(display, "x-special/gnome-copied-files", False) ||
+           atom == XInternAtom(display, "text/uri-list", False);
+}
+
+void suppressImagePathTextFallback(bool* added, std::string* data)
+{
+    if (added[IClipboard::kPNG] && added[IClipboard::kText] &&
+        (looksLikeImagePathOrUri(data[IClipboard::kText]) ||
+         looksLikePngPayload(data[IClipboard::kText]))) {
+        LOG((CLOG_DEBUG "suppressing image-derived text because PNG payload is available"));
+        added[IClipboard::kText] = false;
+        data[IClipboard::kText].clear();
+    }
+}
+
+} // namespace
 
 //
 // XWindowsClipboard
 //
 
 XWindowsClipboard::XWindowsClipboard(IXWindowsImpl* impl, Display* display,
-                Window window, ClipboardID id) :
+                Window window, ClipboardID id, double absoluteReadDeadline) :
     m_display(display),
     m_window(window),
     m_id(id),
@@ -49,7 +146,9 @@ XWindowsClipboard::XWindowsClipboard(IXWindowsImpl* impl, Display* display,
     m_time(0),
     m_owner(false),
     m_timeOwned(0),
-    m_timeLost(0)
+    m_timeLost(0),
+    m_absoluteReadDeadline(absoluteReadDeadline),
+    m_readValid(false)
 {
     m_impl = impl;
     // get some atoms
@@ -83,14 +182,20 @@ XWindowsClipboard::XWindowsClipboard(IXWindowsImpl* impl, Display* display,
         break;
     }
 
-    // add converters, most desired first
-    m_converters.push_back(new XWindowsClipboardHTMLConverter(m_display,
-                                "text/html"));
-    m_converters.push_back(new XWindowsClipboardHTMLConverter(m_display,
-                                "application/x-moz-nativehtml"));
+    // Add converters in the order requestors should prefer. Rich web
+    // editors such as Chrome contenteditable fields commonly pick the
+    // first usable text target from TARGETS; prefer plain text over
+    // remote HTML fragments so malformed CF_HTML does not block paste.
+    m_converters.push_back(new XWindowsClipboardURIListFileConverter(
+                                m_display, "x-special/gnome-copied-files", true));
+    m_converters.push_back(new XWindowsClipboardURIListFileConverter(m_display));
     m_converters.push_back(new XWindowsClipboardBMPConverter(m_display));
     m_converters.push_back(new XWindowsClipboardPNGConverter(m_display));
     m_converters.push_back(new XWindowsClipboardURIListPNGConverter(m_display));
+    m_converters.push_back(new XWindowsClipboardFileListConverter(m_display,
+                                "x-special/gnome-copied-files", true));
+    m_converters.push_back(new XWindowsClipboardFileListConverter(m_display,
+                                "text/uri-list", false));
     m_converters.push_back(new XWindowsClipboardUTF8Converter(m_display,
                                 "text/plain;charset=UTF-8"));
     m_converters.push_back(new XWindowsClipboardUTF8Converter(m_display,
@@ -105,6 +210,10 @@ XWindowsClipboard::XWindowsClipboard(IXWindowsImpl* impl, Display* display,
                                 "text/plain"));
     m_converters.push_back(new XWindowsClipboardTextConverter(m_display,
                                 "STRING"));
+    m_converters.push_back(new XWindowsClipboardHTMLConverter(m_display,
+                                "text/html"));
+    m_converters.push_back(new XWindowsClipboardHTMLConverter(m_display,
+                                "application/x-moz-nativehtml"));
 
     // we have no data
     clearCache();
@@ -114,6 +223,19 @@ XWindowsClipboard::~XWindowsClipboard()
 {
     clearReplies();
     clearConverters();
+}
+
+bool
+XWindowsClipboard::shouldSuppressPngTextFallbackForTest(const std::string& text)
+{
+    return looksLikeImagePathOrUri(text) || looksLikePngPayload(text);
+}
+
+bool
+XWindowsClipboard::isProviderReadValidForTest(
+    bool targetsRead, bool advertisedSupportedTarget, bool formatRead)
+{
+    return formatRead || (targetsRead && !advertisedSupportedTarget);
 }
 
 void
@@ -188,18 +310,28 @@ XWindowsClipboard::addSimpleRequest(Window requestor,
         type = getTimestampData(data, &format);
     }
     else {
-        IXWindowsClipboardConverter* converter = getConverter(target);
-        if (converter != NULL) {
+        for (ConverterList::const_iterator index = m_converters.begin();
+                                    index != m_converters.end(); ++index) {
+            IXWindowsClipboardConverter* converter = *index;
+            if (converter->getAtom() != target) {
+                continue;
+            }
+
             IClipboard::EFormat clipboardFormat = converter->getFormat();
-            if (m_added[clipboardFormat]) {
-                try {
-                    data   = converter->fromIClipboard(m_data[clipboardFormat]);
-                    format = converter->getDataSize();
-                    type   = converter->getAtom();
-                }
-                catch (...) {
-                    // ignore -- cannot convert
-                }
+            if (!m_added[clipboardFormat] ||
+                (isTextUriListTarget(m_display, target) &&
+                 (clipboardFormat == kText || (clipboardFormat == kPNG && m_added[kFileList])))) {
+                continue;
+            }
+
+            try {
+                data   = converter->fromIClipboard(m_data[clipboardFormat]);
+                format = converter->getDataSize();
+                type   = converter->getAtom();
+                break;
+            }
+            catch (...) {
+                // ignore -- another converter for this target may work
             }
         }
     }
@@ -316,6 +448,11 @@ void XWindowsClipboard::add(EFormat format, const std::string& data)
     assert(m_open);
     assert(m_owner);
 
+    if (format == IClipboard::kFileList && data.empty()) {
+        LOG((CLOG_DEBUG "skipping empty file-list clipboard payload for clipboard %d", m_id));
+        return;
+    }
+
     LOG((CLOG_DEBUG "add %d bytes to clipboard %d format: %d", data.size(), m_id, format));
 
     m_data[format]  = data;
@@ -402,6 +539,12 @@ std::string XWindowsClipboard::get(EFormat format) const
     return m_data[format];
 }
 
+bool
+XWindowsClipboard::wasLastReadValid() const
+{
+    return m_readValid;
+}
+
 void
 XWindowsClipboard::clearConverters()
 {
@@ -447,6 +590,15 @@ XWindowsClipboard::checkCache() const
     }
     m_checkCache = false;
 
+    // We already hold the authoritative bytes while owning the selection.
+    // Requesting TIMESTAMP/data from our own window blocks this same event
+    // thread, which is also responsible for answering SelectionRequest.
+    // Recheck ownership because SelectionClear may still be queued.
+    if (m_owner &&
+        m_impl->XGetSelectionOwner(m_display, m_selection) == m_window) {
+        return;
+    }
+
     // get the time the clipboard ownership was taken by the current
     // owner.
     if (m_motif) {
@@ -478,6 +630,7 @@ XWindowsClipboard::doClearCache()
 {
     m_checkCache = false;
     m_cached     = false;
+    m_readValid  = false;
     for (SInt32 index = 0; index < kNumFormats; ++index) {
         m_data[index]  = "";
         m_added[index] = false;
@@ -497,8 +650,15 @@ XWindowsClipboard::fillCache() const
 void
 XWindowsClipboard::doFillCache()
 {
+    m_readValid = false;
     if (m_motif) {
         motifFillCache();
+        for (SInt32 format = 0; format < kNumFormats; ++format) {
+            if (m_added[format]) {
+                m_readValid = true;
+                break;
+            }
+        }
     }
     else {
         icccmFillCache();
@@ -520,61 +680,89 @@ XWindowsClipboard::icccmFillCache()
     const Atom atomTargets = m_atomTargets;
     Atom target;
     std::string data;
-    if (!icccmGetSelection(atomTargets, &target, &data) ||
-        (target != m_atomAtom && target != m_atomTargets)) {
+    const bool targetsRead =
+        icccmGetSelection(atomTargets, &target, &data) &&
+        (target == m_atomAtom || target == m_atomTargets) &&
+        data.size() % sizeof(Atom) == 0;
+    if (!targetsRead) {
         LOG((CLOG_DEBUG1 "selection doesn't support TARGETS"));
-        data = "";
-        XWindowsUtil::appendAtomData(data, XA_STRING);
+        data.clear();
     }
 
-    XWindowsUtil::convertAtomProperty(data);
-    const Atom* targets = reinterpret_cast<const Atom*>(data.data()); // TODO: Safe?
     const UInt32 numTargets = data.size() / sizeof(Atom);
-    LOG((CLOG_DEBUG "  available targets: %s", XWindowsUtil::atomsToString(m_display, targets, numTargets).c_str()));
+    std::vector<Atom> targets(numTargets);
+    if (!data.empty()) std::memcpy(targets.data(), data.data(), data.size());
+    LOGC(numTargets, (CLOG_DEBUG "  available targets: %s", XWindowsUtil::atomsToString(m_display, targets.data(), numTargets).c_str()));
 
-    // try each converter in order (because they're in order of
-    // preference).
-    for (ConverterList::const_iterator index = m_converters.begin();
-                                index != m_converters.end(); ++index) {
-        IXWindowsClipboardConverter* converter = *index;
+    bool advertisedSupportedTarget = false;
+    bool formatRead = false;
+    std::map<Atom, std::string> selections;
 
-        // skip already handled targets
-        if (m_added[converter->getFormat()]) {
-            continue;
-        }
-
-        // see if atom is in target list
-        Atom target = None;
-        // XXX -- just ask for the converter's target to see if it's
-        // available rather than checking TARGETS.  i've seen clipboard
-        // owners that don't report all the targets they support.
-        target = converter->getAtom();
-        /*
-        for (UInt32 i = 0; i < numTargets; ++i) {
-            if (converter->getAtom() == targets[i]) {
-                target = targets[i];
-                break;
+    // Some owners echo the same bytes for every requested MIME type.
+    // Never turn an ordinary string into HTML or a file selection by
+    // probing an unadvertised target. Keep a plain-text fallback for
+    // legacy owners without a usable TARGETS response.
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass && (formatRead || advertisedSupportedTarget)) break;
+        const bool probeAdvertised = pass == 0;
+        for (ConverterList::const_iterator index = m_converters.begin();
+                                    index != m_converters.end(); ++index) {
+            IXWindowsClipboardConverter* converter = *index;
+            bool advertised = false;
+            for (UInt32 i = 0; i < numTargets; ++i) {
+                if (converter->getAtom() == targets[i]) {
+                    advertised = true;
+                    break;
+                }
             }
-        }
-        */
-        if (target == None) {
-            continue;
-        }
+            advertisedSupportedTarget |= advertised;
+            if (advertised != probeAdvertised ||
+                m_added[converter->getFormat()]) {
+                continue;
+            }
 
-        // get the data
-        Atom actualTarget;
-        std::string targetData;
-        if (!icccmGetSelection(target, &actualTarget, &targetData)) {
-            LOG((CLOG_DEBUG1 "  no data for target %s", XWindowsUtil::atomToString(m_display, target).c_str()));
-            continue;
-        }
+            const Atom target = converter->getAtom();
+            const bool uriList = isTextUriListTarget(m_display, target);
+            if (!advertised && (converter->getFormat() != kText || uriList)) continue;
+            // File paths, file metadata and a PNG preview must all describe
+            // the same selection. Request each URI target at most once.
+            std::string scratch;
+            const std::string* raw = &scratch;
+            if (uriList) {
+                auto entry = selections.emplace(target, std::string());
+                if (entry.second) {
+                    Atom actualTarget;
+                    if (!icccmGetSelection(target, &actualTarget, &entry.first->second) ||
+                        entry.first->second.size() > RemoteFileClipboard::kMaxNativeFileSelectionBytes)
+                        std::string().swap(entry.first->second);
+                }
+                raw = &entry.first->second;
+                if (raw->empty()) continue;
+            }
+            else {
+                Atom actualTarget;
+                if (!icccmGetSelection(target, &actualTarget, &scratch)) continue;
+            }
 
-        // add to clipboard and note we've done it
-        IClipboard::EFormat format = converter->getFormat();
-        m_data[format]  = converter->toIClipboard(targetData);
-        m_added[format] = true;
-        LOG((CLOG_DEBUG "added format %d for target %s (%u %s)", format, XWindowsUtil::atomToString(m_display, target).c_str(), targetData.size(), targetData.size() == 1 ? "byte" : "bytes"));
+            const auto& targetData = *raw;
+            IClipboard::EFormat format = converter->getFormat();
+            std::string convertedData = converter->toIClipboard(targetData);
+            if (!shouldStoreConvertedClipboardData(
+                    format, convertedData, targetData)) {
+                LOG((CLOG_DEBUG1 "skipping empty conversion for target %s", XWindowsUtil::atomToString(m_display, target).c_str()));
+                continue;
+            }
+
+            formatRead = true;
+            m_data[format]  = std::move(convertedData);
+            m_added[format] = true;
+            LOG((CLOG_DEBUG "added format %d for target %s (%u %s)", format, XWindowsUtil::atomToString(m_display, target).c_str(), targetData.size(), targetData.size() == 1 ? "byte" : "bytes"));
+        }
     }
+
+    suppressImagePathTextFallback(m_added, m_data);
+    m_readValid = isProviderReadValidForTest(
+        targetsRead, advertisedSupportedTarget, formatRead);
 }
 
 bool
@@ -585,7 +773,8 @@ XWindowsClipboard::icccmGetSelection(Atom target,
     assert(data         != NULL);
 
     // request data conversion
-    CICCCMGetClipboard getter(m_window, m_time, m_atomData);
+    CICCCMGetClipboard getter(m_window, m_time, m_atomData,
+                              m_absoluteReadDeadline);
     if (!getter.readClipboard(m_display, m_selection,
                                 target, actualTarget, data)) {
         LOG((CLOG_DEBUG1 "can't get data for selection target %s", XWindowsUtil::atomToString(m_display, target).c_str()));
@@ -605,8 +794,10 @@ XWindowsClipboard::icccmGetTime() const
     Atom actualTarget;
     std::string data;
     if (icccmGetSelection(m_atomTimestamp, &actualTarget, &data) &&
-        actualTarget == m_atomInteger) {
-        Time time = *reinterpret_cast<const Time*>(data.data());
+        actualTarget == m_atomInteger && data.size() == sizeof(::Time)) {
+        ::Time native = 0;
+        std::memcpy(&native, data.data(), sizeof(native));
+        const Time time = static_cast<Time>(native);
         LOG((CLOG_DEBUG1 "got ICCCM time %d", time));
         return time;
     }
@@ -809,12 +1000,20 @@ XWindowsClipboard::motifFillCache()
             continue;
         }
 
-        // add to clipboard and note we've done it
         IClipboard::EFormat format = converter->getFormat();
-        m_data[format]  = converter->toIClipboard(targetData);
+        std::string convertedData = converter->toIClipboard(targetData);
+        if (!shouldStoreConvertedClipboardData(format, convertedData, targetData)) {
+            LOG((CLOG_DEBUG1 "skipping empty conversion for target %s", XWindowsUtil::atomToString(m_display, target).c_str()));
+            continue;
+        }
+
+        // add to clipboard and note we've done it
+        m_data[format]  = convertedData;
         m_added[format] = true;
         LOG((CLOG_DEBUG "added format %d for target %s", format, XWindowsUtil::atomToString(m_display, target).c_str()));
     }
+
+    suppressImagePathTextFallback(m_added, m_data);
 }
 
 bool
@@ -868,9 +1067,10 @@ XWindowsClipboard::insertMultipleReply(Window requestor,
     }
 
     // data is a list of atom pairs:  target, property
-    XWindowsUtil::convertAtomProperty(data);
-    const Atom* targets = reinterpret_cast<const Atom*>(data.data());
+    if (data.size() % (2 * sizeof(Atom)) != 0) return false;
     const UInt32 numTargets = data.size() / sizeof(Atom);
+    std::vector<Atom> targets(numTargets);
+    if (!data.empty()) std::memcpy(targets.data(), data.data(), data.size());
 
     // add replies for each target
     bool changed = false;
@@ -1022,10 +1222,10 @@ XWindowsClipboard::sendReply(Reply* reply)
 
         // send INCR reply if incremental and we haven't replied yet
         if (useINCR && !reply->m_replied) {
-            UInt32 size = reply->m_data.size();
+            const unsigned long size = reply->m_data.size();
             if (!XWindowsUtil::setWindowProperty(m_display,
                                 reply->m_requestor, reply->m_property,
-                                &size, 4, m_atomINCR, 32)) {
+                                &size, sizeof(size), m_atomINCR, 32)) {
                 failed = true;
             }
         }
@@ -1036,6 +1236,8 @@ XWindowsClipboard::sendReply(Reply* reply)
             UInt32 size = reply->m_data.size() - reply->m_ptr;
             if (size > maxRequestSize)
                 size = maxRequestSize;
+            if (reply->m_format == 32) size -= size % sizeof(long);
+            if (reply->m_format == 16) size -= size % sizeof(short);
 
             // send it
             if (!XWindowsUtil::setWindowProperty(m_display,
@@ -1243,6 +1445,11 @@ Atom XWindowsClipboard::getTargetsData(std::string& data, int* format) const
 
         // skip formats we don't have
         if (m_added[converter->getFormat()]) {
+            if (converter->getFormat() == IClipboard::kText &&
+                isTextUriListTarget(m_display, converter->getAtom()) &&
+                converter->fromIClipboard(m_data[IClipboard::kText]).empty()) {
+                continue;
+            }
             XWindowsUtil::appendAtomData(data, converter->getAtom());
         }
     }
@@ -1267,7 +1474,8 @@ Atom XWindowsClipboard::getTimestampData(std::string& data, int* format) const
 //
 
 XWindowsClipboard::CICCCMGetClipboard::CICCCMGetClipboard(
-                Window requestor, Time time, Atom property) :
+                Window requestor, Time time, Atom property,
+                double absoluteReadDeadline) :
     m_requestor(requestor),
     m_time(time),
     m_property(property),
@@ -1277,6 +1485,7 @@ XWindowsClipboard::CICCCMGetClipboard::CICCCMGetClipboard(
     m_reading(false),
     m_data(NULL),
     m_actualTarget(NULL),
+    m_absoluteReadDeadline(absoluteReadDeadline),
     m_error(false)
 {
     // do nothing
@@ -1332,17 +1541,21 @@ XWindowsClipboard::CICCCMGetClipboard::readClipboard(Display* display,
     std::vector<XEvent> events;
     Stopwatch timeout(false);    // timer not stopped, not triggered
     static const double s_timeout = 0.25;    // FIXME -- is this too short?
-    bool noWait = false;
     while (!m_done && !m_failed) {
+        Thread::testCancel();
+
         // fail if timeout has expired
-        if (timeout.getTime() >= s_timeout) {
+        if (timeout.getTime() >= s_timeout ||
+            (m_absoluteReadDeadline > 0.0 &&
+             ARCH->time() >= m_absoluteReadDeadline)) {
             m_failed = true;
             break;
         }
 
         // process events if any otherwise sleep
-        if (noWait || XPending(display) > 0) {
-            while (!m_done && !m_failed && (noWait || XPending(display) > 0)) {
+        if (XPending(display) > 0) {
+            while (!m_done && !m_failed && XPending(display) > 0) {
+                Thread::testCancel();
                 XNextEvent(display, &xevent);
                 if (!processEvent(display, &xevent)) {
                     // not processed so save it
@@ -1351,12 +1564,6 @@ XWindowsClipboard::CICCCMGetClipboard::readClipboard(Display* display,
                 else {
                     // reset timer since we've made some progress
                     timeout.reset();
-
-                    // don't sleep anymore, just block waiting for events.
-                    // we're assuming here that the clipboard owner will
-                    // complete the protocol correctly.  if we continue to
-                    // sleep we'll get very bad performance.
-                    noWait = true;
                 }
             }
         }

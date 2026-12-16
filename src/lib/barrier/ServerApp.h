@@ -29,6 +29,7 @@
 #include "base/EventTypes.h"
 
 #include <map>
+#include <atomic>
 
 enum EServerState {
     kUninitialized,
@@ -91,8 +92,8 @@ public:
     void handleScreenError(const Event&, void*);
     void handleSuspend(const Event&, void*);
     void handleResume(const Event&, void*);
-    ClientListener* openClientListener(const NetworkAddress& address);
-    Server* openServer(Config& config, PrimaryClient* primaryClient);
+    virtual ClientListener* openClientListener(const NetworkAddress& address);
+    virtual Server* openServer(Config& config, PrimaryClient* primaryClient);
     void handleNoClients(const Event&, void*);
     bool startServer();
     int mainLoop();
@@ -100,6 +101,11 @@ public:
     int standardStartup(int argc, char** argv);
     int foregroundStartup(int argc, char** argv);
     void startNode();
+    bool ipcInputReady() const override;
+    std::uint64_t ipcInputGeneration() const override;
+    std::string ipcInputDesktopName() const override;
+    bool ipcStandbyInputProbe(std::uint64_t& inputGeneration,
+                              std::string& desktopName) const override;
 
     static ServerApp& instance() { return (ServerApp&)App::instance(); }
 
@@ -114,6 +120,8 @@ public:
     NetworkAddress*        m_barrierAddress;
 
 private:
+    friend class ServerAppTestAccess;
+    std::atomic<bool> m_inputFailure{false};
     void handleScreenSwitched(const Event&, void*  data);
 };
 

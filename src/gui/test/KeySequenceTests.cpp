@@ -95,7 +95,7 @@ TEST_P(KeySequenceLoadSaveTestFixture, SupportsSpecialSymbols)
     auto filename = getTemporaryFilename();
 
     {
-        QSettings settings(filename, QSettings::NativeFormat);
+        QSettings settings(filename, QSettings::IniFormat);
         KeySequence sequence;
 
         sequence.appendKey(key, 0);
@@ -105,7 +105,7 @@ TEST_P(KeySequenceLoadSaveTestFixture, SupportsSpecialSymbols)
         settings.endGroup();
     }
     {
-        QSettings settings(filename, QSettings::NativeFormat);
+        QSettings settings(filename, QSettings::IniFormat);
         KeySequence sequence;
 
         settings.beginGroup("test");
@@ -121,7 +121,7 @@ TEST_P(KeySequenceLoadSaveTestFixture, SupportsSpecialSymbols)
     QFile::remove(filename);
 }
 
-INSTANTIATE_TEST_CASE_P(
+INSTANTIATE_TEST_SUITE_P(
         KeySequenceLoadSaveTests,
         KeySequenceLoadSaveTestFixture,
         ::testing::ValuesIn(s_key_sequence_test_keys));

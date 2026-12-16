@@ -20,6 +20,9 @@
 #include "ServerConfig.h"
 #include "HotkeyDialog.h"
 #include "ActionDialog.h"
+#include "DialogPresentation.h"
+#include <QPushButton>
+#include <QStyle>
 
 #include <QtCore>
 #include <QtGui>
@@ -34,8 +37,42 @@ ServerConfigDialog::ServerConfigDialog(QWidget* parent, ServerConfig& config, co
     m_Message("")
 {
     setupUi(this);
+    setObjectName(QStringLiteral("ServerConfigDialogBase"));
+    m_pScreenSetupView->setMinimumHeight(240);
+    m_pScreenSetupView->setMaximumHeight(QWIDGETSIZE_MAX);
+    m_pScreenSetupView->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    QPixmap trash = QIcon(":/res/icons/workspace/trash.png").pixmap(qRound(24 * devicePixelRatioF()), qRound(24 * devicePixelRatioF()));
+    trash.setDevicePixelRatio(devicePixelRatioF());
+    m_pTrashScreenWidget->setPixmap(trash);
+    QPixmap device = QIcon(":/res/icons/workspace/devices.png").pixmap(qRound(32 * devicePixelRatioF()), qRound(32 * devicePixelRatioF()));
+    device.setDevicePixelRatio(devicePixelRatioF());
+    m_pLabelNewScreenWidget->setPixmap(device);
+    auto* screenLayout = qobject_cast<QVBoxLayout*>(m_pTabScreens->layout());
+    screenLayout->setStretch(1, 1);
+    auto* controls = new QHBoxLayout;
+    auto* edit = new QPushButton(this);
+    edit->setObjectName("editScreenButton");
+    edit->setIcon(QIcon(":/res/icons/workspace/settings.png"));
+    auto* remove = new QPushButton(this);
+    remove->setObjectName("removeScreenButton");
+    remove->setIcon(QIcon(":/res/icons/workspace/trash.png"));
+    controls->addWidget(edit);
+    controls->addWidget(remove);
+    controls->addStretch();
+    screenLayout->insertLayout(2, controls);
+    connect(edit, &QPushButton::clicked, this, [this] {
+        QKeyEvent key(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(m_pScreenSetupView, &key);
+    });
+    connect(remove, &QPushButton::clicked, this, [this] {
+        QKeyEvent key(QEvent::KeyPress, Qt::Key_Delete, Qt::NoModifier);
+        QApplication::sendEvent(m_pScreenSetupView, &key);
+    });
+    DialogPresentation::scrollEditor(this, QSize(940, 700));
 
-    m_pCheckBoxHeartbeat->setChecked(serverConfig().hasHeartbeat());
+    m_pCheckBoxHeartbeat->setChecked(true);
+    m_pCheckBoxHeartbeat->setEnabled(false);
+    m_pCheckBoxHeartbeat->setToolTip(tr("Heartbeat is always enabled to keep reconnects responsive."));
     m_pSpinBoxHeartbeat->setValue(serverConfig().heartbeat());
 
     m_pCheckBoxRelativeMouseMoves->setChecked(serverConfig().relativeMouseMoves());
@@ -59,20 +96,48 @@ ServerConfigDialog::ServerConfigDialog(QWidget* parent, ServerConfig& config, co
     m_pCheckBoxEnableDragAndDrop->setChecked(serverConfig().enableDragAndDrop());
 
     m_pCheckBoxEnableClipboard->setChecked(serverConfig().clipboardSharing());
+    m_pCheckBoxClipboardFollowFocus->setChecked(serverConfig().clipboardFollowFocus());
+    m_pCheckBoxClipboardFollowFocus->setEnabled(m_pCheckBoxEnableClipboard->isChecked());
+    connect(m_pCheckBoxEnableClipboard, &QCheckBox::toggled,
+            m_pCheckBoxClipboardFollowFocus, &QWidget::setEnabled);
 
     for (const Hotkey& hotkey : serverConfig().hotkeys()) {
         m_pListHotkeys->addItem(hotkey.text());
     }
 
     m_pScreenSetupView->setModel(&m_ScreenSetupModel);
+    m_pScreenSetupView->setCurrentIndex(m_ScreenSetupModel.index(serverConfig().numRows() / 2, serverConfig().numColumns() / 2));
 
     if (serverConfig().numScreens() == 0)
         model().screen(serverConfig().numColumns() / 2, serverConfig().numRows() / 2) = Screen(defaultScreenName);
+
+    retranslateDynamicUi();
+}
+
+void ServerConfigDialog::retranslateDynamicUi()
+{
+    label_2->setText(tr("Arrange devices to match their positions on your desk."));
+    label_3->setText(tr("Drag the device icon into an empty cell to add a screen. Select a cell and press Enter to edit; use Ctrl + arrow keys to move a device."));
+    findChild<QPushButton*>("editScreenButton")->setText(tr("Add / Edit screen"));
+    findChild<QPushButton*>("removeScreenButton")->setText(tr("Remove screen"));
+    m_pLabelServerConfigSummary->setText(tr("Configured screens: %1 · Hotkeys: %2 · Clipboard sharing: %3")
+        .arg(serverConfig().numScreens())
+        .arg(serverConfig().hotkeys().size())
+        .arg(serverConfig().clipboardSharing() ? tr("On") : tr("Off")));
+}
+
+void ServerConfigDialog::changeEvent(QEvent* event)
+{
+    if (event->type() == QEvent::LanguageChange) {
+        retranslateUi(this);
+        retranslateDynamicUi();
+    }
+    QDialog::changeEvent(event);
 }
 
 void ServerConfigDialog::showEvent(QShowEvent* event)
 {
-    QDialog::show();
+    QDialog::showEvent(event);
 
     if (!m_Message.isEmpty())
     {
@@ -83,7 +148,7 @@ void ServerConfigDialog::showEvent(QShowEvent* event)
 
 void ServerConfigDialog::accept()
 {
-    serverConfig().haveHeartbeat(m_pCheckBoxHeartbeat->isChecked());
+    serverConfig().haveHeartbeat(true);
     serverConfig().setHeartbeat(m_pSpinBoxHeartbeat->value());
 
     serverConfig().setRelativeMouseMoves(m_pCheckBoxRelativeMouseMoves->isChecked());
@@ -108,6 +173,7 @@ void ServerConfigDialog::accept()
     serverConfig().setIgnoreAutoConfigClient(m_pCheckBoxIgnoreAutoConfigClient->isChecked());
     serverConfig().setEnableDragAndDrop(m_pCheckBoxEnableDragAndDrop->isChecked());
     serverConfig().setClipboardSharing(m_pCheckBoxEnableClipboard->isChecked());
+    serverConfig().setClipboardFollowFocus(m_pCheckBoxClipboardFollowFocus->isChecked());
 
     // now that the dialog has been accepted, copy the new server config to the original one,
     // which is a reference to the one in MainWindow.
