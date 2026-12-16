@@ -4,10 +4,8 @@ final result: passed
 
 ## Visual target and evidence
 
-Selected target: first displayed concept,
-`/home/zyt/.codex/generated_images/01a08fd3-feac-7a62-9689-a04dd5678eed/exec-e7e3396e-3dc4-4d31-b8aa-0dfd3098fa72.png`.
-
-Evidence directory: `/home/zyt/文档/ChatGPT/日常/weave-ui-redesign-2026-09-14`.
+The first displayed concept was the visual target. The screenshots below
+refer to the local `weave-ui-redesign-2026-09-14` evidence directory.
 The target and `desktop-v5.png` are 1488×1056 pixels, density 1; both were
 opened together for comparison. `small-v5.png` covers 560×420. This is a Qt
 native app, not a website: no browser/CSS viewport is involved.

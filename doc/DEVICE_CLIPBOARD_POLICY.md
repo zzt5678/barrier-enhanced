@@ -5,8 +5,8 @@ opt out in its screen entry while other devices continue sharing:
 
 ```text
 section: screens
-    mac-mini:
-    macbook-air:
+    desk-mac:
+    travel-mac:
         clipboardSharing = false
     ubuntu:
 end

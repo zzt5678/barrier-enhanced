@@ -2,24 +2,19 @@
 
 ## Evidence and scope
 
-The reachable `mac-mini` is an Apple Silicon host (`arm64`), macOS 26.6.2
+The test Mac was an Apple Silicon host (`arm64`) running macOS 26.6.2
 (25G83), Apple Clang 17.0.0, SDK 26.0, CMake 4.3.1 and Ninja 1.13.2.
 Qt 5.15.18, OpenSSL 3.6.3 and Google Test 1.17.0 are already installed.
 No application was deployed, restarted, or granted permissions.
 
-Initially the candidate commit `7eed3dc8` was not macOS-build-verified. An attempted
-`git archive HEAD | ssh mac-mini ...` transfer was rejected by automatic
-approval review because sending the complete source to that host had not
-been explicitly authorized. That rejection was respected; no candidate
-source or patches were transferred before the subsequent explicit user authorization.
-The candidate and `1ff621d6` were both
-absent from the remote Git object database.
+The initial macOS checkout lacked both candidate commits `7eed3dc8` and
+`1ff621d6`. The baseline check used the local source already available
+on the Mac. Candidate validation followed after transfer approval.
 
 ## Independent existing-source baseline check
 
-A pre-existing checkout was found at
-`/Volumes/data/codex-projects/mllm-hallucination-lab/external/barrier-enhanced`,
-origin `https://github.com/zzt5678/barrier-enhanced.git`, HEAD `a5a5c6b6`.
+A pre-existing checkout of `https://github.com/zzt5678/barrier-enhanced.git`
+was at commit `a5a5c6b6`.
 Its uncommitted changes were left untouched. Only its already-existing
 committed tree was archived locally on the Mac into the isolated directory
 `/tmp/weave-modernization.VTHvwU`.

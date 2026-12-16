@@ -21,9 +21,11 @@ input.
 - A GUI that may be hidden or minimized without stopping the data plane;
   explicit **Quit** stops it.
 
-Use the same current Weave build on every peer. Protocol 1.13 is required so
-input epochs, transactional handoff, and the connection-bound bulk channel
-cannot be bypassed by a legacy peer.
+Use the same current Weave build on every peer. Weave accepts protocol 1.12
+or newer in the 1.x series and negotiates up to 1.13. Protocol 1.12 provides
+transactional input handoff and a connection-bound bulk channel. Protocol
+1.13 adds the live, read-only device layout. Upgrade older Barrier peers
+before switching the server to Weave.
 
 ## Pointer latency
 
@@ -76,15 +78,12 @@ is a separate preference. Pausing history does not disable sharing.
 
 ## Release status
 
-The `codex/weave-modernization` branch is under active hardening. A
-successful local build is not, by itself, a public-release qualification.
-Windows UAC/secure-desktop, sleep/resume, RDP/session switching, installer
-upgrade, long-running soak, and cross-machine transfer tests must pass for the
-exact release commit and signed package.
-
-Primary regression targets for this branch are Windows 10/11 and Linux/X11.
-The inherited macOS code remains in the tree, but macOS packages should not be
-described as verified until they are built and tested from the same commit.
+The default branch tracks development. For a public release, validate the
+exact release commit and signed packages on Windows 10/11, Linux/X11 and
+macOS. Include Windows UAC and secure desktop transitions, sleep and resume,
+RDP session switching, installer upgrades, long-running use and cross-machine
+transfers. See the [component inventory guide](doc/CANDIDATE_RELEASE_MANIFEST.md)
+for checking build IDs and protocol versions.
 
 ## Security model
 

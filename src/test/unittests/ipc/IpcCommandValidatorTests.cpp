@@ -296,7 +296,7 @@ TEST(IpcCommandValidatorTests, elevatedClientDerivationKeepsServerAddressLast)
 
     ASSERT_TRUE(IpcCommandValidator::sanitizeDaemonRequest(
         "weavec --debug INFO --name windows --enable-drag-drop "
-        "--drop-dir C:\\Users\\user\\Inbox 100.76.98.15:24800",
+        "--drop-dir C:\\Users\\user\\Inbox 192.0.2.15:24800",
         IpcCommandMessage::kElevateAsNeeded,
         "C:\\Program Files\\Weave\\weaves.exe",
         "C:\\Program Files\\Weave\\weavec.exe",
@@ -317,7 +317,7 @@ TEST(IpcCommandValidatorTests, elevatedClientDerivationKeepsServerAddressLast)
         "--name windows --no-daemon --no-tray --ipc "
         "--stop-on-desk-switch --profile-dir "
         "C:\\ProgramData\\Weave\\LaunchProfiles\\owner\\v1-1234 "
-        "--service-standby 100.76.98.15:24800",
+        "--service-standby 192.0.2.15:24800",
         standby);
 }
 

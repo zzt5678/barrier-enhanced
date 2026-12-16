@@ -1368,7 +1368,7 @@ observe(last, current, now):
   "connectionId": "...",
   "transferId": 42,
   "sessionId": "...",
-  "peer": "zyt",
+  "peer": "desk-client",
   "itemCount": 2,
   "bytes": 123456,
   "durationMs": 87,

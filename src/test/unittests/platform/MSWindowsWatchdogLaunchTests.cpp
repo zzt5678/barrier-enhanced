@@ -163,7 +163,7 @@ TEST(MSWindowsWatchdogLaunchTests,
 {
     const std::string persisted =
         "\"C:\\Program Files\\Weave\\weavec.exe\" --name windows "
-        "--ipc --enable-drag-drop 100.76.98.15:24800";
+        "--ipc --enable-drag-drop 192.0.2.15:24800";
 
     const std::string launch =
         MSWindowsWatchdog::makeStandbyLaunchCommand(persisted);
@@ -171,7 +171,7 @@ TEST(MSWindowsWatchdogLaunchTests,
     EXPECT_EQ(
         "\"C:\\Program Files\\Weave\\weavec.exe\" --name windows "
         "--ipc --enable-drag-drop --service-standby "
-        "100.76.98.15:24800",
+        "192.0.2.15:24800",
         launch);
 }
 
